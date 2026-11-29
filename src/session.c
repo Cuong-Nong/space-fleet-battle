@@ -1,0 +1,91 @@
+#include "session.h"
+
+#include <string.h>
+
+/* Mảng lưu toàn bộ phiên kết nối, ánh xạ trực tiếp theo chỉ số socket fd */
+Session sessions[MAX_CLIENTS];
+
+/* Kiểm tra fd có nằm trong giới hạn chỉ số mảng hay không */
+static int is_fd_in_range(int fd) {
+    return (fd >= 0 && fd < MAX_CLIENTS);
+}
+
+/* Đưa một ô trong mảng sessions về trạng thái trống ban đầu */
+static void clear_slot(int fd) {
+    if (!is_fd_in_range(fd)) {
+        return;
+    }
+    sessions[fd].socket_fd = -1;
+    sessions[fd].connected = 0;
+    sessions[fd].user_id = 0;
+    sessions[fd].username[0] = '\0';
+    sessions[fd].is_logged_in = 0;
+    sessions[fd].team_id = -1;
+    sessions[fd].is_in_game = 0;
+}
+
+void session_init_all(void) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clear_slot(i);
+    }
+}
+
+int session_open(int fd) {
+    if (!is_fd_in_range(fd)) {
+        return -1;
+    }
+    /* Xóa sạch dữ liệu cũ (nếu có) trước khi đánh dấu kết nối mới */
+    clear_slot(fd);
+    sessions[fd].socket_fd = fd;
+    sessions[fd].connected = 1;
+    return 0;
+}
+
+void session_reset(int fd) {
+    if (!is_fd_in_range(fd)) {
+        return;
+    }
+    clear_slot(fd);
+}
+
+int session_is_valid_fd(int fd) {
+    if (!is_fd_in_range(fd)) {
+        return 0;
+    }
+    return (sessions[fd].connected == 1) ? 1 : 0;
+}
+
+int session_is_logged_in(int fd) {
+    if (!session_is_valid_fd(fd)) {
+        return 0;
+    }
+    return (sessions[fd].is_logged_in == 1) ? 1 : 0;
+}
+
+int session_find_by_user_id(int user_id) {
+    if (user_id <= 0) {
+        return -1;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (sessions[i].connected == 1 &&
+            sessions[i].is_logged_in == 1 &&
+            sessions[i].user_id == user_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int session_find_by_username(const char *name) {
+    if (name == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (sessions[i].connected == 1 &&
+            sessions[i].is_logged_in == 1 &&
+            strcmp(sessions[i].username, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}

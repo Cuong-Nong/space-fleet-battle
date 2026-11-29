@@ -1,0 +1,52 @@
+#ifndef SESSION_H
+#define SESSION_H
+
+#include <sys/select.h>
+
+/* Số kết nối tối đa trùng với giới hạn của select() */
+#define MAX_CLIENTS FD_SETSIZE
+#define USERNAME_SESSION_MAX 32
+
+/*
+ * Cấu trúc lưu trạng thái một phiên kết nối của client trên RAM.
+ * Quy ước:
+ * - socket_fd = -1 khi ô trống.
+ * - connected = 1 khi fd là kết nối còn sống, 0 khi ô trống.
+ * - user_id = 0 nghĩa là chưa đăng nhập (id thật bắt đầu từ 1).
+ * - team_id = -1 nghĩa là chưa ở trong đội nào.
+ */
+typedef struct {
+    int socket_fd;
+    int connected;
+    int user_id;
+    char username[USERNAME_SESSION_MAX];
+    int is_logged_in;
+    int team_id;
+    int is_in_game;
+} Session;
+
+/* Mảng phiên toàn cục, chỉ số mảng chính là socket fd */
+extern Session sessions[MAX_CLIENTS];
+
+/* Đặt mọi ô trong mảng sessions về trạng thái trống */
+void session_init_all(void);
+
+/* Gọi khi accept(): trả 0 nếu ok, -1 nếu fd ngoài khoảng 0..MAX_CLIENTS-1 */
+int session_open(int fd);
+
+/* Gọi khi đóng kết nối: xóa sạch ô fd */
+void session_reset(int fd);
+
+/* Trả 1 nếu fd nằm trong khoảng hợp lệ và connected == 1, ngược lại trả 0 */
+int session_is_valid_fd(int fd);
+
+/* Trả 1 nếu fd hợp lệ và is_logged_in == 1, ngược lại trả 0 */
+int session_is_logged_in(int fd);
+
+/* Trả fd đang đăng nhập với user_id tương ứng, -1 nếu không tìm thấy */
+int session_find_by_user_id(int user_id);
+
+/* Trả fd đang đăng nhập với username tương ứng, -1 nếu không tìm thấy */
+int session_find_by_username(const char *name);
+
+#endif /* SESSION_H */
