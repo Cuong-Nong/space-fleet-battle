@@ -1,4 +1,6 @@
 #include "session.h"
+#include "protocol.h"
+#include "logger.h"
 
 #include <string.h>
 
@@ -88,4 +90,30 @@ int session_find_by_username(const char *name) {
         }
     }
     return -1;
+}
+
+int check_auth(int fd, int command_type) {
+    if (!session_is_valid_fd(fd)) {
+        return 0;
+    }
+
+    /* Cho phep CMD_REGISTER va CMD_LOGIN khi chua dang nhap */
+    if (command_type == CMD_REGISTER || command_type == CMD_LOGIN) {
+        return 1;
+    }
+
+    if (session_is_logged_in(fd)) {
+        return 1;
+    }
+
+    /*
+     * Luu y thiet ke: De goc ghi "tra loi va dong ket noi", nhung ham nay
+     * KHONG tu dong ket noi. Viec dong socket nam o server.c (cleanup_client)
+     * de don dep tai nguyen dung cho; server.c quyet dinh co dong hay chi tu choi lenh.
+     */
+    Packet err_pkt;
+    packet_set(&err_pkt, CMD_ERROR, "204 NOT LOGGED IN");
+    send_packet(fd, &err_pkt);
+    LOG_WARN("Unauthorized command %d from fd %d", command_type, fd);
+    return 0;
 }

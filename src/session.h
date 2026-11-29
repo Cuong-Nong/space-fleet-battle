@@ -49,4 +49,10 @@ int session_find_by_user_id(int user_id);
 /* Trả fd đang đăng nhập với username tương ứng, -1 nếu không tìm thấy */
 int session_find_by_username(const char *name);
 
+/*
+ * Middleware kiểm tra quyền trước khi server xử lý mỗi gói tin.
+ * Trả 1 nếu được phép xử lý, 0 nếu từ chối (tự gửi CMD_ERROR 204 nếu chưa đăng nhập).
+ */
+int check_auth(int fd, int command_type);
+
 #endif /* SESSION_H */
