@@ -39,7 +39,13 @@ ifneq ($(wildcard src/test_logger.c),)
 else
 	@echo "Bo qua test_logger (chua co src/test_logger.c)"
 endif
+ifneq ($(wildcard src/test_session.c),)
+	$(CC) $(CFLAGS) -o test_session src/test_session.c src/session.c
+	./test_session
+else
+	@echo "Bo qua test_session (chua co src/test_session.c)"
+endif
 
 clean:
-	rm -f server client test_protocol test_logger *.o src/*.o
+	rm -f server client test_protocol test_logger test_session *.o src/*.o
 	@echo "Da xoa tat ca cac file .o va file chay."
