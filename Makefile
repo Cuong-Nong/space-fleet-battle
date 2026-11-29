@@ -40,7 +40,7 @@ else
 	@echo "Bo qua test_logger (chua co src/test_logger.c)"
 endif
 ifneq ($(wildcard src/test_session.c),)
-	$(CC) $(CFLAGS) -o test_session src/test_session.c src/session.c
+	$(CC) $(CFLAGS) -o test_session src/test_session.c src/session.c src/protocol.c src/logger.c
 	./test_session
 else
 	@echo "Bo qua test_session (chua co src/test_session.c)"
