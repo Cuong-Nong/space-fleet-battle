@@ -27,6 +27,12 @@ client: src/client.c src/protocol.c
 	$(CC) $(CFLAGS) -o $@ $^
 
 test:
+ifneq ($(wildcard src/test_team.c),)
+	$(CC) $(CFLAGS) -o test_team src/test_team.c src/team.c src/session.c src/protocol.c src/logger.c
+	./test_team
+else
+	@echo "Bo qua test_team (chua co src/test_team.c)"
+endif
 ifneq ($(wildcard src/test_protocol.c),)
 	$(CC) $(CFLAGS) -o test_protocol src/test_protocol.c src/protocol.c
 	./test_protocol
@@ -47,5 +53,5 @@ else
 endif
 
 clean:
-	rm -f server client test_protocol test_logger test_session *.o src/*.o
+	rm -f server client test_protocol test_logger test_session test_team *.o src/*.o
 	@echo "Da xoa tat ca cac file .o va file chay."

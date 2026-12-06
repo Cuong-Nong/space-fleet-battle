@@ -1,4 +1,7 @@
 #include "protocol.h"
+#include "auth.h"
+#include "session.h"
+#include "team.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -49,6 +52,15 @@ static void close_client(int fd) {
         return;
     }
 
+    int team_slot = team_find_by_member_fd(fd);
+    if (team_slot >= 0) {
+        if (teams[team_slot].leader_fd == fd) {
+            team_delete(teams[team_slot].team_id);
+        } else {
+            team_remove_member(teams[team_slot].team_id, fd);
+        }
+    }
+    session_reset(fd);
     close(fd);
     memset(&clients[fd], 0, sizeof(clients[fd]));
     printf("Client disconnected: fd=%d\n", fd);
@@ -75,6 +87,7 @@ static int queue_response(Client *client, int command_type, const char *payload)
 static int process_packet(Client *client, int fd) {
     uint32_t wire_header[2];
     uint32_t command_type;
+    Packet pkt;
 
     memcpy(wire_header, client->input, WIRE_HEADER_SIZE);
     command_type = ntohl(wire_header[1]);
@@ -86,7 +99,68 @@ static int process_packet(Client *client, int fd) {
 
     printf("Received command %u from fd=%d\n", command_type, fd);
     fflush(stdout);
-    return queue_response(client, CMD_OK, "100 OK");
+    if (!check_auth(fd, (int)command_type)) {
+        return 0;
+    }
+
+    uint32_t wire_payload_len;
+    memcpy(&wire_payload_len, client->input, sizeof(wire_payload_len));
+    uint32_t payload_len = ntohl(wire_payload_len);
+    char payload[MAX_LEN + 1];
+    if (payload_len > MAX_LEN) {
+        packet_set(&pkt, CMD_ERROR, "200 INVALID FORMAT");
+        send_packet(fd, &pkt);
+        return 0;
+    }
+    memcpy(payload, client->input + WIRE_HEADER_SIZE, payload_len);
+    payload[payload_len] = '\0';
+
+    switch ((int)command_type) {
+        case CMD_REGISTER:
+            handle_register(fd, payload);
+            break;
+        case CMD_LOGIN:
+            handle_login(fd, payload);
+            break;
+        case CMD_LOGOUT:
+            handle_logout(fd);
+            break;
+        case CMD_CREATE_TEAM:
+            handle_create_team(fd, payload);
+            break;
+        case CMD_DELETE_TEAM:
+            handle_delete_team(fd, payload);
+            break;
+        case CMD_LIST_TEAMS:
+            handle_list_teams(fd, payload);
+            break;
+        case CMD_LIST_MEMBERS:
+            handle_list_members(fd, payload);
+            break;
+        case CMD_JOIN_REQUEST:
+            handle_join_request(fd, payload);
+            break;
+        case CMD_JOIN_APPROVE:
+            handle_join_approve(fd, payload);
+            break;
+        case CMD_INVITE:
+            handle_invite(fd, payload);
+            break;
+        case CMD_INVITE_ACCEPT:
+            handle_invite_accept(fd, payload);
+            break;
+        case CMD_LEAVE_TEAM:
+            handle_leave_team(fd, payload);
+            break;
+        case CMD_KICK_MEMBER:
+            handle_kick_member(fd, payload);
+            break;
+        default:
+            packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
+            send_packet(fd, &pkt);
+            break;
+    }
+    return 0;
 }
 
 static int read_client(int fd) {
@@ -233,6 +307,7 @@ static void accept_clients(int listener) {
         memset(&clients[fd], 0, sizeof(clients[fd]));
         clients[fd].active = 1;
         clients[fd].expected_len = WIRE_HEADER_SIZE;
+        session_open(fd);
         printf("Client connected: fd=%d\n", fd);
         fflush(stdout);
     }
@@ -331,6 +406,8 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    session_init_all();
+    team_init_all();
     printf("Server listening on port %s\n", argv[1]);
     fflush(stdout);
     run_server(listener);

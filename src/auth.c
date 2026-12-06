@@ -1,12 +1,20 @@
 #include "auth.h"
 #include "protocol.h"
+#include "session.h"
+#include "team.h"
+#include "logger.h"
 
 #include <ctype.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
+static char users_file_path[1024] = USERS_FILE;
+
 void auth_set_users_file(const char *path) {
-    (void)path;
+    if (path != NULL && *path != '\0') {
+        snprintf(users_file_path, sizeof(users_file_path), "%s", path);
+    }
 }
 
 int auth_validate_username(const char *s) {
@@ -91,41 +99,177 @@ static int split_credentials(const char *payload,
 }
 
 int auth_find_user(const char *username, User *out) {
-    (void)username;
-    (void)out;
+    if (username == NULL || out == NULL) {
+        return 0;
+    }
+    FILE *file = fopen(users_file_path, "r");
+    if (file == NULL) {
+        return -1;
+    }
+    char line[USERNAME_MAX + PASSWORD_MAX + 32];
+    while (fgets(line, sizeof(line), file) != NULL) {
+        line[strcspn(line, "\r\n")] = '\0';
+        int id;
+        char name[USERNAME_MAX + 1];
+        char password[PASSWORD_MAX + 1];
+        if (sscanf(line, "%d|%20[^|]|%32s", &id, name, password) == 3 &&
+            strcmp(name, username) == 0) {
+            out->user_id = id;
+            snprintf(out->username, sizeof(out->username), "%s", name);
+            snprintf(out->password, sizeof(out->password), "%s", password);
+            fclose(file);
+            return 1;
+        }
+    }
+    fclose(file);
     return 0;
 }
 
 int auth_add_user(const char *username, const char *password, int *new_id) {
-    (void)username;
-    (void)password;
-    (void)new_id;
-    return -1;
+    if (!auth_validate_username(username) || !auth_validate_password(password)) {
+        return -1;
+    }
+
+    FILE *file = fopen(users_file_path, "r");
+    int max_id = 0;
+    if (file != NULL) {
+        char line[USERNAME_MAX + PASSWORD_MAX + 32];
+        while (fgets(line, sizeof(line), file) != NULL) {
+            int id;
+            char name[USERNAME_MAX + 1];
+            char pass[PASSWORD_MAX + 1];
+            if (sscanf(line, "%d|%20[^|]|%32[^|\r\n]", &id, name, pass) >= 1 &&
+                id > max_id) {
+                max_id = id;
+            }
+            if (sscanf(line, "%d|%20[^|]|%32[^|\r\n]", &id, name, pass) == 3 &&
+                strcmp(name, username) == 0) {
+                fclose(file);
+                return -1;
+            }
+        }
+        fclose(file);
+    }
+
+    file = fopen(users_file_path, "a");
+    if (file == NULL) {
+        return -1;
+    }
+    int id = max_id + 1;
+    if (fprintf(file, "%d|%s|%s\n", id, username, password) < 0) {
+        fclose(file);
+        return -1;
+    }
+    fclose(file);
+    if (new_id != NULL) {
+        *new_id = id;
+    }
+    return 0;
 }
 
 int auth_register_core(const char *payload, int *new_id) {
-    (void)split_credentials;
-    (void)payload;
-    (void)new_id;
-    return RC_UNKNOWN_ERROR;
+    char username[USERNAME_MAX + 1];
+    char password[PASSWORD_MAX + 1];
+    if (!split_credentials(payload, username, sizeof(username),
+                            password, sizeof(password))) {
+        return RC_INVALID_FORMAT;
+    }
+    if (!auth_validate_username(username) || !auth_validate_password(password)) {
+        return RC_INVALID_FORMAT;
+    }
+    User existing;
+    int found = auth_find_user(username, &existing);
+    if (found < 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    if (found > 0) {
+        return RC_USERNAME_EXISTS;
+    }
+    if (auth_add_user(username, password, new_id) != 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    return RC_OK;
 }
 
 int auth_login_core(const char *payload, User *out) {
-    (void)payload;
-    (void)out;
-    return RC_UNKNOWN_ERROR;
+    char username[USERNAME_MAX + 1];
+    char password[PASSWORD_MAX + 1];
+    if (!split_credentials(payload, username, sizeof(username),
+                            password, sizeof(password))) {
+        return RC_INVALID_FORMAT;
+    }
+    User found;
+    int result = auth_find_user(username, &found);
+    if (result < 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    if (result == 0 || strcmp(found.password, password) != 0) {
+        return RC_WRONG_CREDENTIALS;
+    }
+    if (out != NULL) {
+        *out = found;
+    }
+    return RC_OK;
 }
 
 void handle_register(int fd, char *payload) {
-    (void)fd;
-    (void)payload;
+    int new_id = 0;
+    int rc = auth_register_core(payload, &new_id);
+    Packet pkt;
+    if (rc == RC_OK) {
+        char response[MAX_LEN + 1];
+        snprintf(response, sizeof(response), "100 OK|%d", new_id);
+        packet_set(&pkt, CMD_OK, response);
+    } else {
+        packet_set(&pkt, CMD_ERROR, rc == RC_USERNAME_EXISTS
+                       ? "201 USERNAME EXISTS"
+                       : rc == RC_INVALID_FORMAT
+                       ? "200 INVALID FORMAT"
+                       : "999 UNKNOWN ERROR");
+    }
+    send_packet(fd, &pkt);
 }
 
 void handle_login(int fd, char *payload) {
-    (void)fd;
-    (void)payload;
+    User user;
+    int rc = auth_login_core(payload, &user);
+    Packet pkt;
+    if (rc == RC_OK) {
+        sessions[fd].is_logged_in = 1;
+        sessions[fd].user_id = user.user_id;
+        snprintf(sessions[fd].username, sizeof(sessions[fd].username),
+                 "%s", user.username);
+        char response[MAX_LEN + 1];
+        snprintf(response, sizeof(response), "100 OK|%d", user.user_id);
+        packet_set(&pkt, CMD_OK, response);
+    } else {
+        packet_set(&pkt, CMD_ERROR, rc == RC_WRONG_CREDENTIALS
+                       ? "202 WRONG CREDENTIALS"
+                       : rc == RC_INVALID_FORMAT
+                       ? "200 INVALID FORMAT"
+                       : "999 UNKNOWN ERROR");
+    }
+    send_packet(fd, &pkt);
 }
 
 void handle_logout(int fd) {
-    (void)fd;
+    if (!session_is_logged_in(fd)) {
+        Packet pkt;
+        packet_set(&pkt, CMD_ERROR, "204 NOT LOGGED IN");
+        send_packet(fd, &pkt);
+        return;
+    }
+    int team_slot = team_find_by_member_fd(fd);
+    if (team_slot >= 0) {
+        if (teams[team_slot].leader_fd == fd) {
+            team_delete(teams[team_slot].team_id);
+        } else {
+            team_remove_member(teams[team_slot].team_id, fd);
+        }
+    }
+    session_reset(fd);
+    session_open(fd);
+    Packet pkt;
+    packet_set(&pkt, CMD_OK, "100 OK");
+    send_packet(fd, &pkt);
 }
