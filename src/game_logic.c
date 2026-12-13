@@ -76,6 +76,15 @@ Match* find_match_by_fd(int fd, Spaceship **out_ship) {
     return NULL;
 }
 
+Match* find_match_by_id(int match_id) {
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        if (matches[i].is_active && matches[i].match_id == match_id) {
+            return &matches[i];
+        }
+    }
+    return NULL;
+}
+
 void destroy_match(int match_id) {
     for (int i = 0; i < MAX_MATCHES; i++) {
         if (matches[i].is_active && matches[i].match_id == match_id) {
