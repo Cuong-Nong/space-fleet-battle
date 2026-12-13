@@ -29,6 +29,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d mua 50 dan Phao 30mm (-100c, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         case ITEM_LASER_CANNON: {
             if (ship->coin < 1000) return -2;
             Weapon *existing = find_weapon_on_ship(ship, 2);
@@ -48,6 +49,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d trang bi Phao Laze (-1000c, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         case ITEM_LASER_BATTERY: {
             if (ship->coin < 100) return -2;
             Weapon *w = find_weapon_on_ship(ship, 2);
@@ -57,6 +59,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d mua Nguon Laze (-100c, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         case ITEM_MISSILE: {
             if (ship->coin < 2000) return -2;
             Weapon *existing = find_weapon_on_ship(ship, 3);
@@ -76,6 +79,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d trang bi Ten lua (-2000c, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         case ITEM_BASIC_ARMOR: {
             if (ship->coin < 1000) return -2;
             if (ship->armor_count >= MAX_ARMORS) return -5;
@@ -88,6 +92,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d lap Giap co ban (+300 Armor, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         case ITEM_HEAVY_ARMOR: {
             if (ship->coin < 2000) return -2;
             if (ship->armor_count >= MAX_ARMORS) return -5;
@@ -100,6 +105,7 @@ int buy_item(int fd, int item_code) {
             LOG_INFO("[Match #%d] FD %d lap Giap tang cuong (+700 Armor, con %dc)", m->match_id, fd, ship->coin);
             return 0;
         }
+
         default:
             return -6;
     }

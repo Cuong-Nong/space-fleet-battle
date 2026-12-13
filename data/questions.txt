@@ -1,0 +1,6 @@
+1|DONG|Giao thuc nao o tang Giao van dam bao truyen tin cay (TCP/UDP)?|TCP
+2|DONG|Ham nao tren Server dung de chap nhan ket noi tu Client?|accept
+3|BAC|Co che nao giup Server xu ly nhieu socket dong thoi tren 1 luong?|select
+4|BAC|Hien tuong nhieu goi tin TCP bi gop chung trong 1 lan recv goi la gi?|dinh goi
+5|VANG|Ham khoa mutex trong thu vien pthread cua C la gi?|pthread_mutex_lock
+6|VANG|Cong mac dinh cua giao thuc HTTPS la bao nhieu?|443
