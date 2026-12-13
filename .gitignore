@@ -12,6 +12,9 @@ test_logger
 logs/*.log
 !logs/.gitkeep
 
+# User credentials data
+users.txt
+
 # Editor & OS files
 .vscode/
 .idea/
