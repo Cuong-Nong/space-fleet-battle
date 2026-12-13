@@ -1,0 +1,51 @@
+#ifndef TEAM_H
+#define TEAM_H
+
+#include "protocol.h"
+
+#define MAX_TEAMS 20
+#define TEAM_MAX_MEMBERS 3
+#define TEAM_NAME_MAX 32
+
+typedef struct {
+    int team_id;
+    char team_name[TEAM_NAME_MAX + 1];
+    int leader_fd;
+    int member_fds[TEAM_MAX_MEMBERS];
+    int member_count;
+    int is_in_match;
+} Team;
+
+extern Team teams[MAX_TEAMS];
+
+void team_init_all(void);
+int team_find_by_id(int team_id);
+int team_find_by_leader_fd(int leader_fd);
+int team_find_by_member_fd(int member_fd);
+int team_is_leader(int team_id, int fd);
+int team_is_member(int team_id, int fd);
+int team_add_member(int team_id, int fd);
+int team_remove_member(int team_id, int fd);
+
+int team_create(int leader_fd, const char *team_name);
+int team_delete(int team_id);
+int team_init(void);
+int team_get_slot_by_id(int team_id);
+int team_get_count(void);
+
+/* Core helpers used by unit tests and server handlers. */
+int create_team(int fd, const char *team_name);
+int delete_team(int team_id);
+
+void handle_create_team(int fd, char *payload);
+void handle_delete_team(int fd, char *payload);
+void handle_list_teams(int fd, char *payload);
+void handle_list_members(int fd, char *payload);
+void handle_join_request(int fd, char *payload);
+void handle_join_approve(int fd, char *payload);
+void handle_invite(int fd, char *payload);
+void handle_invite_accept(int fd, char *payload);
+void handle_leave_team(int fd, char *payload);
+void handle_kick_member(int fd, char *payload);
+
+#endif /* TEAM_H */
