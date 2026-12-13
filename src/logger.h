@@ -2,33 +2,32 @@
 #define LOGGER_H
 
 #include <stdio.h>
+#include <stdarg.h>
+#include <time.h>
 
-/*
- * Ghi log với mức độ (level) và nội dung (message).
- * An toàn đa luồng, tự động gắn nhãn thời gian [YYYY-MM-DD HH:MM:SS].
- */
-void log_event(const char *level, const char *message);
+static inline void _engine_log(const char *level, const char *fmt, ...) {
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    char time_buf[32];
+    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", t);
 
-/*
- * Các macro tiện ích định dạng chuỗi trước khi ghi log.
- * Sử dụng buffer tạm 512 byte và ##__VA_ARGS__ an toàn.
- */
-#define LOG_INFO(fmt, ...) do { \
-    char _log_buf[512]; \
-    snprintf(_log_buf, sizeof(_log_buf), fmt, ##__VA_ARGS__); \
-    log_event("INFO", _log_buf); \
-} while (0)
+    char msg_buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
+    va_end(args);
 
-#define LOG_WARN(fmt, ...) do { \
-    char _log_buf[512]; \
-    snprintf(_log_buf, sizeof(_log_buf), fmt, ##__VA_ARGS__); \
-    log_event("WARN", _log_buf); \
-} while (0)
+    printf("[%s] [%s] %s\n", time_buf, level, msg_buf);
 
-#define LOG_ERROR(fmt, ...) do { \
-    char _log_buf[512]; \
-    snprintf(_log_buf, sizeof(_log_buf), fmt, ##__VA_ARGS__); \
-    log_event("ERROR", _log_buf); \
-} while (0)
+    FILE *f = fopen("logs/server.log", "a");
+    if (f) {
+        fprintf(f, "[%s] [%s] %s\n", time_buf, level, msg_buf);
+        fclose(f);
+    }
+}
 
-#endif /* LOGGER_H */
+#define LOG_INFO(...)  _engine_log("INFO", __VA_ARGS__)
+#define LOG_WARN(...)  _engine_log("WARN", __VA_ARGS__)
+#define LOG_ERROR(...) _engine_log("ERROR", __VA_ARGS__)
+
+#endif
