@@ -1,5 +1,8 @@
 #include "auth.h"
 #include "protocol.h"
+#include "session.h"
+#include "team.h"
+#include "logger.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -9,7 +12,7 @@
 #include <string.h>
 
 /* Đường dẫn file lưu tài khoản (có thể đổi bằng auth_set_users_file khi test) */
-static char g_users_file[256] = USERS_FILE;
+static char g_users_file[1024] = USERS_FILE;
 
 void auth_set_users_file(const char *path) {
     if (path == NULL || path[0] == '\0') {
@@ -246,28 +249,108 @@ int auth_add_user(const char *username, const char *password, int *new_id) {
 }
 
 int auth_register_core(const char *payload, int *new_id) {
-    (void)split_credentials;
-    (void)payload;
-    (void)new_id;
-    return RC_UNKNOWN_ERROR;
+    char username[USERNAME_MAX + 1];
+    char password[PASSWORD_MAX + 1];
+    if (!split_credentials(payload, username, sizeof(username),
+                            password, sizeof(password))) {
+        return RC_INVALID_FORMAT;
+    }
+    if (!auth_validate_username(username) || !auth_validate_password(password)) {
+        return RC_INVALID_FORMAT;
+    }
+    User existing;
+    int found = auth_find_user(username, &existing);
+    if (found < 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    if (found > 0) {
+        return RC_USERNAME_EXISTS;
+    }
+    if (auth_add_user(username, password, new_id) != 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    return RC_OK;
 }
 
 int auth_login_core(const char *payload, User *out) {
-    (void)payload;
-    (void)out;
-    return RC_UNKNOWN_ERROR;
+    char username[USERNAME_MAX + 1];
+    char password[PASSWORD_MAX + 1];
+    if (!split_credentials(payload, username, sizeof(username),
+                            password, sizeof(password))) {
+        return RC_INVALID_FORMAT;
+    }
+    User found;
+    int result = auth_find_user(username, &found);
+    if (result < 0) {
+        return RC_UNKNOWN_ERROR;
+    }
+    if (result == 0 || strcmp(found.password, password) != 0) {
+        return RC_WRONG_CREDENTIALS;
+    }
+    if (out != NULL) {
+        *out = found;
+    }
+    return RC_OK;
 }
 
 void handle_register(int fd, char *payload) {
-    (void)fd;
-    (void)payload;
+    int new_id = 0;
+    int rc = auth_register_core(payload, &new_id);
+    Packet pkt;
+    if (rc == RC_OK) {
+        char response[MAX_LEN + 1];
+        snprintf(response, sizeof(response), "100 OK|%d", new_id);
+        packet_set(&pkt, CMD_OK, response);
+    } else {
+        packet_set(&pkt, CMD_ERROR, rc == RC_USERNAME_EXISTS
+                       ? "201 USERNAME EXISTS"
+                       : rc == RC_INVALID_FORMAT
+                       ? "200 INVALID FORMAT"
+                       : "999 UNKNOWN ERROR");
+    }
+    send_packet(fd, &pkt);
 }
 
 void handle_login(int fd, char *payload) {
-    (void)fd;
-    (void)payload;
+    User user;
+    int rc = auth_login_core(payload, &user);
+    Packet pkt;
+    if (rc == RC_OK) {
+        sessions[fd].is_logged_in = 1;
+        sessions[fd].user_id = user.user_id;
+        snprintf(sessions[fd].username, sizeof(sessions[fd].username),
+                 "%s", user.username);
+        char response[MAX_LEN + 1];
+        snprintf(response, sizeof(response), "100 OK|%d", user.user_id);
+        packet_set(&pkt, CMD_OK, response);
+    } else {
+        packet_set(&pkt, CMD_ERROR, rc == RC_WRONG_CREDENTIALS
+                       ? "202 WRONG CREDENTIALS"
+                       : rc == RC_INVALID_FORMAT
+                       ? "200 INVALID FORMAT"
+                       : "999 UNKNOWN ERROR");
+    }
+    send_packet(fd, &pkt);
 }
 
 void handle_logout(int fd) {
-    (void)fd;
+    if (!session_is_logged_in(fd)) {
+        Packet pkt;
+        packet_set(&pkt, CMD_ERROR, "204 NOT LOGGED IN");
+        send_packet(fd, &pkt);
+        return;
+    }
+    int team_slot = team_find_by_member_fd(fd);
+    if (team_slot >= 0) {
+        if (teams[team_slot].leader_fd == fd) {
+            team_delete(teams[team_slot].team_id);
+        } else {
+            team_remove_member(teams[team_slot].team_id, fd);
+        }
+    }
+    session_reset(fd);
+    session_open(fd);
+    Packet pkt;
+    packet_set(&pkt, CMD_OK, "100 OK");
+    send_packet(fd, &pkt);
 }
