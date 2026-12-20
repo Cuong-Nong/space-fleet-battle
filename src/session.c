@@ -4,7 +4,10 @@
 
 #include <string.h>
 
-/* Mảng lưu toàn bộ phiên kết nối, ánh xạ trực tiếp theo chỉ số socket fd */
+/*
+ * [ngoài bài giảng] Lưu phiên kết nối bằng mảng ánh xạ trực tiếp theo socket fd (truy cập O(1));
+ * bài giảng mục 3.1 dùng mảng clients[] lưu danh sách fd duyệt tuyến tính.
+ */
 Session sessions[MAX_CLIENTS];
 
 /* Kiểm tra fd có nằm trong giới hạn chỉ số mảng hay không */
@@ -107,9 +110,10 @@ int check_auth(int fd, int command_type) {
     }
 
     /*
-     * Luu y thiet ke: De goc ghi "tra loi va dong ket noi", nhung ham nay
-     * KHONG tu dong ket noi. Viec dong socket nam o server.c (cleanup_client)
-     * de don dep tai nguyen dung cho; server.c quyet dinh co dong hay chi tu choi lenh.
+     * Theo bài giảng mục 4.3: giao thức làm việc theo phiên có xác thực và trả mã phản hồi 3 chữ số.
+     * Lưu ý thiết kế: Đề gốc ghi "trả lỗi và đóng kết nối", nhưng hàm này
+     * KHÔNG tự đóng kết nối. Việc đóng socket nằm ở server.c (close_client)
+     * để dọn dẹp tài nguyên đúng chỗ; server.c quyết định có đóng hay chỉ từ chối lệnh.
      */
     Packet err_pkt;
     packet_set(&err_pkt, CMD_ERROR, "204 NOT LOGGED IN");
