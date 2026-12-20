@@ -58,15 +58,13 @@ def run(folder):
         send(a, "LIST_MEMBERS 1", b"alpha:leader|bravo")
         send(c, "LIST_MEMBERS 2", b"charlie:leader|delta")
         print("PASS: four CLI sessions, two teams of two")
-        os.write(a, b"CHALLENGE 2\n")
-        reply = expect(a, b"[SERVER] ")
-        if b"\n" not in reply.split(b"[SERVER] ")[-1]:
-            reply += expect(a, b"\n")
-        if b"207 INVALID STATE" in reply:
-            print("BLOCKED: server rejected CHALLENGE 2 (207 INVALID STATE)")
-            return 2
-        assert b"[SERVER] OK" in reply, reply
-        print("PASS: server accepted challenge request (match not tested)")
+        send(a, "CHALLENGE 2")
+        expect(c, b"CHALLENGE|1|Blue")
+        assert b"=== TRAN DAU ===" in send(c, "CHALLENGE_ACCEPT 1|1")
+        for player in (a, b, d):
+            expect(player, b"=== TRAN DAU ===")
+        send(a, "LEAVE_TEAM", b"207 INVALID STATE")
+        print("PASS: challenge accepted, all four players in match (combat not tested)")
         return 0
     finally:
         for process, master, slave in clients:

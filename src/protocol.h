@@ -54,7 +54,20 @@ typedef enum {
 
     /* Thông báo & phản hồi */
     CMD_NOTIFY,             /* S->C: "nội dung thông báo tự do"
-                               hoặc sự kiện đội: "TEAM_DELETED" (đội trưởng vừa xóa đội) */
+                               hoặc sự kiện đội:
+                               "TEAM_DELETED" (đội trưởng vừa xóa đội)
+                               "JOIN_REQUEST|team_id|username" (gửi đội trưởng)
+                               "JOIN_APPROVED|team_id", "JOIN_REJECTED|team_id" (gửi người xin vào)
+                               "INVITE|team_id|team_name" (gửi người được mời)
+                               "INVITE_ACCEPTED|team_id|username",
+                               "INVITE_REJECTED|team_id|username" (gửi đội trưởng)
+                               "KICKED" (gửi người bị đuổi)
+                               "MEMBER_LEFT|team_id|username",
+                               "MEMBER_KICKED|team_id|username",
+                               "LEADER_CHANGED|team_id|username" (gửi thành viên còn lại)
+                               "CHALLENGE|team_id|team_name" (gửi đội trưởng bị thách đấu)
+                               "CHALLENGE_REJECTED|team_id|team_name" (gửi đội trưởng thách đấu)
+                               "MATCH_START|match_id|team1_id|team2_id" (gửi cả 2 đội) */
     CMD_OK,                 /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
     CMD_ERROR               /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
 } CommandType;
