@@ -173,6 +173,63 @@ static void send_to_match(const Match *m, int cmd, const char *payload) {
     }
 }
 
+/*
+ * Gửi snapshot trạng thái từng tàu trong trận (mỗi tàu một gói CMD_STATE_UPDATE) cho cả trận.
+ * Theo bài giảng mục 4.3: quy ước định dạng bản tin cố định, phân tách trường bằng '|'.
+ * Theo bài giảng mục 2.3: gửi tới từng socket qua send_to_match -> send_packet (dùng send + MSG_NOSIGNAL).
+ */
+static void broadcast_match_state(int match_id) {
+    Match *m = find_match_by_id(match_id);
+    if (m == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < m->ship_count; i++) {
+        const Spaceship *ship = &m->ships[i];
+        int owner_fd = ship->owner_fd;
+        if (owner_fd < 0 || owner_fd >= MAX_CLIENTS ||
+            sessions[owner_fd].username[0] == '\0') {
+            continue;
+        }
+
+        int ammo30 = 0;
+        int laser_shots = 0;
+        int missiles = 0;
+        for (int w = 0; w < ship->weapon_count; w++) {
+            if (ship->weapons[w].id == 1) {
+                ammo30 += ship->weapons[w].ammo;
+            } else if (ship->weapons[w].id == 2) {
+                laser_shots += ship->weapons[w].ammo;
+            } else if (ship->weapons[w].id == 3) {
+                missiles += ship->weapons[w].ammo;
+            }
+        }
+
+        int armor1 = (ship->armor_count >= 1) ? ship->armors[0].armor_points : 0;
+        int armor2 = (ship->armor_count >= 2) ? ship->armors[1].armor_points : 0;
+
+        char payload[MAX_LEN + 1];
+        int n = snprintf(payload, sizeof(payload),
+                         "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+                         sessions[owner_fd].username,
+                         ship->hp,
+                         ship->armor,
+                         ship->coin,
+                         ship->team_id,
+                         ship->is_dead ? 1 : 0,
+                         ammo30,
+                         laser_shots,
+                         missiles,
+                         armor1,
+                         armor2);
+        if (n > 0 && (size_t)n < MAX_LEN) {
+            send_to_match(m, CMD_STATE_UPDATE, payload);
+        } else {
+            LOG_WARN("Payload CMD_STATE_UPDATE vuot MAX_LEN cho Match #%d", match_id);
+        }
+    }
+}
+
 /* Kiểm tra kết thúc trận, thông báo đội thắng và giải phóng trạng thái phiên/đội/trận */
 static void finish_match_if_over(int match_id) {
     int winner = check_game_over(match_id);
@@ -233,6 +290,7 @@ static void on_attack(int fd, const char *payload) {
         send_to_match(m, CMD_NOTIFY, buf);
         LOG_INFO("fd=%d CMD_ATTACK target=%s weapon=%d -> 100 (dam=%d)",
                  fd, target_name, weapon_code, res);
+        broadcast_match_state(match_id);
         finish_match_if_over(match_id);
         return;
     }
@@ -271,9 +329,14 @@ static void on_buy_item(int fd, const char *payload) {
 
     int res = buy_item(fd, item_code);
     switch (res) {
-        case 0:
+        case 0: {
             reply_to(fd, CMD_OK, RC_OK, "OK BOUGHT", NULL);
+            Match *m = find_match_by_fd(fd, NULL);
+            if (m != NULL) {
+                broadcast_match_state(m->match_id);
+            }
             break;
+        }
         case -1:
             reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
             break;
@@ -314,6 +377,10 @@ static void on_repair(int fd, const char *payload) {
         char hp_str[32];
         snprintf(hp_str, sizeof(hp_str), "%d", res);
         reply_to(fd, CMD_OK, RC_OK, "OK REPAIRED", hp_str);
+        Match *m = find_match_by_fd(fd, NULL);
+        if (m != NULL) {
+            broadcast_match_state(m->match_id);
+        }
     } else if (res == 0) {
         reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "HP FULL");
     } else if (res == -1) {
@@ -381,6 +448,7 @@ static void on_chest_answer(int fd, const char *payload) {
         snprintf(reward_str, sizeof(reward_str), "%d", res);
         reply_to(fd, CMD_OK, RC_OK, "OK CHEST OPENED", reward_str);
         send_to_match(m, CMD_NOTIFY, buf);
+        broadcast_match_state(m->match_id);
     } else if (res == 0) {
         reply_to(fd, CMD_ERROR, RC_DENIED, "DENIED", "WRONG ANSWER");
     } else if (res == -2) {
@@ -831,7 +899,8 @@ static void tick_matches(void) {
                 LOG_WARN("Het o match_timers cho Match #%d", m->match_id);
                 continue;
             }
-            /* hook commit 3: broadcast trạng thái đầu trận */
+            send_to_match(m, CMD_NOTIFY, "Tran dau bat dau");
+            broadcast_match_state(m->match_id);
             continue;
         }
 
