@@ -35,19 +35,19 @@ void packet_set(Packet *pkt, int command_type, const char *payload) {
 
 /*
  * Hàm phụ trợ: Gửi chính xác len byte dữ liệu qua socket.
- * Do TCP là luồng byte, send() có thể chỉ gửi được một phần dữ liệu (partial send)
- * tùy thuộc vào bộ đệm của hệ điều hành, nên cần vòng lặp để gửi nốt phần còn lại.
+ * Theo bài giảng mục 2.1 & 2.3: TCP là giao thức hướng dòng nên send() trả về
+ * số byte thực sự gửi được (có thể ít hơn len), cần lặp để gửi đủ.
  */
 static int send_all(int fd, const void *buf, size_t len) {
     size_t total_sent = 0;
     const char *ptr = (const char *)buf;
 
     while (total_sent < len) {
-        /* MSG_NOSIGNAL ngăn hệ điều hành phát tín hiệu SIGPIPE làm sập tiến trình nếu bên kia ngắt kết nối */
+        // Theo bài giảng mục 2.3: hàm send() hỗ trợ cờ MSG_NOSIGNAL để tránh SIGPIPE khi bên kia đóng kết nối
         ssize_t bytes_sent = send(fd, ptr + total_sent, len - total_sent, MSG_NOSIGNAL);
 
         if (bytes_sent < 0) {
-            /* Nếu bị ngắt bởi tín hiệu hệ thống (signal interrupt), thử lại */
+            // [ngoài bài giảng] Xử lý EINTR để thử lại khi bị tín hiệu ngắt; bài giảng không xử lý riêng EINTR
             if (errno == EINTR) {
                 continue;
             }
@@ -79,10 +79,7 @@ int send_packet(int fd, const Packet *pkt) {
         return -1;
     }
 
-    /*
-     * Chuyển đổi các trường trong header sang Network Byte Order (Big-Endian)
-     * vào một biến tạm để tránh làm thay đổi dữ liệu trong gói tin gốc (*pkt).
-     */
+    // Theo bài giảng mục 2.2 & 2.3: chuyển dữ liệu sang network byte order (big-endian) bằng htonl()
     PacketHeader net_header;
     net_header.payload_len = htonl(pkt->header.payload_len);
     net_header.command_type = htonl(pkt->header.command_type);
@@ -105,25 +102,23 @@ int send_packet(int fd, const Packet *pkt) {
 
 /*
  * Hàm phụ trợ: Nhận chính xác len byte dữ liệu từ socket.
- * - got_any: Cờ báo hiệu đã nhận được byte nào chưa.
+ * Theo bài giảng mục 2.3 & bài tập 2.1: dữ liệu TCP có thể bị tách qua nhiều lần recv();
+ * recv() trả >0 số byte thực nhận, 0 khi bên kia đóng kết nối, -1 khi lỗi.
  * Trả về:
  *   +  1: Nhận đủ len byte thành công.
  *   +  0: Bên kia đóng kết nối khi chưa nhận byte nào của lần gọi này.
  *   + -1: Lỗi socket hoặc bên kia đóng kết nối khi đang nhận dở dang.
  */
-static int recv_all(int fd, void *buf, size_t len, int *got_any) {
+static int recv_all(int fd, void *buf, size_t len) {
     size_t total_recv = 0;
     char *ptr = (char *)buf;
 
-    if (got_any != NULL) {
-        *got_any = 0;
-    }
-
     while (total_recv < len) {
+        // Theo bài giảng mục 2.3: gọi recv() với cờ mặc định 0 và kiểm tra giá trị trả về (>0, 0, -1)
         ssize_t n = recv(fd, ptr + total_recv, len - total_recv, 0);
 
         if (n < 0) {
-            /* Bị ngắt bởi tín hiệu hệ thống, thử lại */
+            // [ngoài bài giảng] Xử lý EINTR để thử lại khi bị tín hiệu ngắt; bài giảng không xử lý riêng EINTR
             if (errno == EINTR) {
                 continue;
             }
@@ -140,9 +135,6 @@ static int recv_all(int fd, void *buf, size_t len, int *got_any) {
         }
 
         total_recv += (size_t)n;
-        if (got_any != NULL) {
-            *got_any = 1;
-        }
     }
 
     return 1; /* Nhận đủ len byte */
@@ -162,8 +154,7 @@ int recv_packet(int fd, Packet *pkt) {
 
     /* 1. Đọc đủ 8 byte header */
     PacketHeader net_header;
-    int got_any = 0;
-    int ret = recv_all(fd, &net_header, sizeof(net_header), &got_any);
+    int ret = recv_all(fd, &net_header, sizeof(net_header));
 
     if (ret == 0) {
         /* Bên kia đóng kết nối trước khi gửi bất kỳ byte nào */
@@ -174,7 +165,7 @@ int recv_packet(int fd, Packet *pkt) {
         return -1;
     }
 
-    /* 2. Chuyển đổi từ Network Byte Order sang Host Byte Order */
+    // [ngoài bài giảng] ntohl() là hàm đối xứng của htonl() (mục 2.2/2.3) để đổi từ network byte order về host byte order
     pkt->header.payload_len = ntohl(net_header.payload_len);
     pkt->header.command_type = ntohl(net_header.command_type);
 
@@ -185,8 +176,7 @@ int recv_packet(int fd, Packet *pkt) {
 
     /* 4. Đọc đúng payload_len byte nếu có payload */
     if (pkt->header.payload_len > 0) {
-        int payload_got_any = 0;
-        int payload_ret = recv_all(fd, pkt->payload, (size_t)pkt->header.payload_len, &payload_got_any);
+        int payload_ret = recv_all(fd, pkt->payload, (size_t)pkt->header.payload_len);
 
         if (payload_ret != 1) {
             /* Lỗi hoặc bên kia đóng kết nối khi đang gửi dở payload */

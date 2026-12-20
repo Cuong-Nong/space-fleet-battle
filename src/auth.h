@@ -12,6 +12,7 @@
 
 /*
  * Quy ước định dạng file users.txt:
+ * - Theo bài giảng mục 4.3 & bài tập 3.2: xác thực người dùng đối chiếu với file cơ sở dữ liệu text.
  * - Mỗi dòng lưu một tài khoản theo dạng: user_id|username|password
  * - user_id là số nguyên dương, tăng dần bắt đầu từ 1.
  */
