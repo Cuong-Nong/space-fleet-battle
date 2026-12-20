@@ -8,7 +8,10 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/select.h>
+#include <poll.h>
+#include <signal.h>
+#include <pthread.h>
+#include <readline/readline.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -136,6 +139,140 @@ static int connect_to_server(const char *ip, int port) {
     return sock;
 }
 
+typedef struct {
+    int server;
+    int events;
+} Receiver;
+
+/* Forward whole packets. Only the main thread touches Readline or stdout. */
+static void *receive_packets(void *arg) {
+    Receiver *rx = arg;
+    Packet packet = {0};
+    while (recv_packet(rx->server, &packet) > 0) {
+        if (send(rx->events, &packet, sizeof packet, 0) < 0)
+            break;
+    }
+    shutdown(rx->events, SHUT_WR);
+    return NULL;
+}
+
+static int server_fd;
+static int done;
+static int result;
+
+static void submit(char *line) {
+    if (!line) {
+        done = 1;
+        return;
+    }
+    char *name = strtok(line, " \t\r\n");
+    if (!name) return;
+    char *payload = strtok(NULL, "\r\n");
+    if (!payload) payload = "";
+    payload += strspn(payload, " \t");
+    if (!strcasecmp(name, "quit")) {
+        done = 1;
+    } else if (!strcasecmp(name, "help")) {
+        print_help();
+    } else {
+        int cmd = find_cmd_by_name(name);
+        if (cmd < 0) {
+            print_available_commands();
+            return;
+        }
+        if (strlen(payload) > MAX_LEN) {
+            puts("Du lieu qua dai.");
+            return;
+        }
+        Packet packet;
+        packet_set(&packet, cmd, payload);
+        if (send_packet(server_fd, &packet) < 0) {
+            perror("send_packet");
+            done = result = 1;
+        }
+    }
+}
+
+static void on_line(char *line) {
+    submit(line);
+    free(line);
+    if (done) rl_callback_handler_remove();
+}
+
+static void show_packet(const Packet *packet) {
+    const char *name = find_name_by_cmd(packet->header.command_type);
+    printf("[SERVER] %s %s\n", name ? name : "UNKNOWN", packet->payload);
+}
+
+static int run_client(int sock) {
+    int events[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, events) < 0) {
+        perror("socketpair");
+        return 1;
+    }
+    server_fd = sock;
+    signal(SIGPIPE, SIG_IGN);
+    Receiver rx = {sock, events[1]};
+    pthread_t thread;
+    int err = pthread_create(&thread, NULL, receive_packets, &rx);
+    if (err) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(err));
+        close(events[0]);
+        close(events[1]);
+        return 1;
+    }
+
+    int tty = isatty(STDIN_FILENO);
+    setbuf(stdout, NULL);
+    puts("HELP: danh sach lenh | QUIT: thoat");
+    if (tty) {
+        rl_bind_key('\t', rl_insert);
+        rl_callback_handler_install("> ", on_line);
+    } else {
+        setbuf(stdin, NULL);
+    }
+    struct pollfd fds[] = {{events[0], POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+    while (!done) {
+        if (poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            result = 1;
+            break;
+        }
+        if (fds[0].revents) {
+            Packet packet;
+            if (tty) rl_clear_visible_line();
+            if (recv(events[0], &packet, sizeof packet, 0) <= 0) {
+                puts("Server da dong ket noi.");
+                break;
+            }
+            show_packet(&packet);
+            if (tty) {
+                rl_on_new_line();
+                rl_redisplay();
+            }
+        }
+        if (fds[1].revents) {
+            if (tty) {
+                rl_callback_read_char();
+            } else {
+                char *line = NULL;
+                size_t size = 0;
+                if (getline(&line, &size, stdin) < 0) done = 1;
+                else submit(line);
+                free(line);
+            }
+        }
+    }
+    if (tty && !done) rl_callback_handler_remove();
+    shutdown(sock, SHUT_RDWR);
+    shutdown(events[0], SHUT_RDWR);
+    pthread_join(thread, NULL);
+    close(events[0]);
+    close(events[1]);
+    return result;
+}
+
 int main(int argc, char *argv[]) {
     if (argc != 3) {
         fprintf(stderr, "Cach dung: %s <IP> <port>\n", argv[0]);
@@ -154,111 +291,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Tắt bộ đệm của stdin để fgets không giữ dữ liệu ngầm khiến select() bỏ sót */
-    setvbuf(stdin, NULL, _IONBF, 0);
-
-    printf("Da ket noi toi %s:%d. Go \"help\" de xem lenh, \"quit\" de thoat.\n",
-           server_ip, port);
-
-    fd_set fdread;
-    char line[MAX_LEN + 128];
-    int exit_code = 0;
-
-    while (1) {
-        /* Phải khởi tạo lại fd_set trước mỗi lần gọi select() */
-        FD_ZERO(&fdread);
-        FD_SET(STDIN_FILENO, &fdread);
-        FD_SET(sock, &fdread);
-
-        int max_fd = (sock > STDIN_FILENO) ? sock : STDIN_FILENO;
-        int ret = select(max_fd + 1, &fdread, NULL, NULL, NULL);
-
-        if (ret < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("Loi select");
-            exit_code = 1;
-            break;
-        }
-
-        /* 1. Xử lý dữ liệu nhập từ bàn phím (STDIN) */
-        if (FD_ISSET(STDIN_FILENO, &fdread)) {
-            if (fgets(line, sizeof(line), stdin) == NULL) {
-                /* EOF (Ctrl+D) */
-                printf("Dong ket noi.\n");
-                break;
-            }
-
-            /* Xóa ký tự xuống dòng */
-            line[strcspn(line, "\r\n")] = '\0';
-
-            /* Bỏ qua khoảng trắng đầu dòng */
-            char *p = line;
-            while (*p == ' ' || *p == '\t') {
-                p++;
-            }
-            if (*p == '\0') {
-                continue;
-            }
-
-            /* Tách từ đầu tiên làm tên lệnh, phần sau khoảng trắng đầu tiên là payload */
-            char *cmd_str = p;
-            char *space = p;
-            while (*space != '\0' && *space != ' ' && *space != '\t') {
-                space++;
-            }
-
-            const char *payload = "";
-            if (*space != '\0') {
-                *space = '\0';
-                payload = space + 1;
-            }
-
-            if (strcasecmp(cmd_str, "quit") == 0) {
-                printf("Thoat chuong trinh.\n");
-                break;
-            }
-            if (strcasecmp(cmd_str, "help") == 0) {
-                print_help();
-                continue;
-            }
-
-            int cmd_type = find_cmd_by_name(cmd_str);
-            if (cmd_type < 0) {
-                printf("Lenh khong hop le: %s\n", cmd_str);
-                print_available_commands();
-                continue;
-            }
-
-            Packet pkt;
-            packet_set(&pkt, cmd_type, payload);
-            if (send_packet(sock, &pkt) < 0) {
-                printf("Mat ket noi voi server khi gui du lieu.\n");
-                exit_code = 1;
-                break;
-            }
-        }
-
-        /* 2. Xử lý dữ liệu nhận được từ Server (socket) */
-        if (FD_ISSET(sock, &fdread)) {
-            Packet resp;
-            int r = recv_packet(sock, &resp);
-            if (r <= 0) {
-                printf("Server da dong ket noi\n");
-                break;
-            }
-
-            const char *cmd_name = find_name_by_cmd(resp.header.command_type);
-            if (cmd_name != NULL) {
-                printf("[SERVER] %s %s\n", cmd_name, resp.payload);
-            } else {
-                printf("[SERVER] %d %s\n", resp.header.command_type, resp.payload);
-            }
-            fflush(stdout);
-        }
-    }
-
+    int status = run_client(sock);
     close(sock);
-    return exit_code;
+    return status;
 }
