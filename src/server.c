@@ -26,6 +26,15 @@
 #define WIRE_HEADER_SIZE (sizeof(uint32_t) * 2)
 #define MAX_PACKET_SIZE (WIRE_HEADER_SIZE + MAX_LEN)
 
+/* [ngoài bài giảng] Dùng #ifndef cho phép ghi đè chu kỳ thả rương khi kiểm thử bằng cờ -D */
+#ifndef CHEST_MIN_SEC
+#define CHEST_MIN_SEC 15
+#endif
+
+#ifndef CHEST_MAX_SEC
+#define CHEST_MAX_SEC 25
+#endif
+
 typedef struct {
     int active;
     unsigned char input[MAX_PACKET_SIZE];
@@ -36,7 +45,14 @@ typedef struct {
     size_t output_sent;
 } Client;
 
+typedef struct {
+    int match_id;
+    time_t next_chest;
+    unsigned long last_tick;
+} MatchTimer;
+
 static Client clients[FD_SETSIZE];
+static MatchTimer match_timers[MAX_MATCHES];
 static volatile sig_atomic_t stop_server;
 
 static void handle_stop_signal(int signal_number) {
@@ -732,10 +748,137 @@ static void accept_clients(int listener) {
     }
 }
 
+/*
+ * [ngoài bài giảng] Dùng rand() lấy khoảng thời gian ngẫu nhiên trong đoạn [CHEST_MIN_SEC, CHEST_MAX_SEC];
+ * bài giảng không trình bày srand/rand.
+ */
+static int random_chest_interval(void) {
+    int min_sec = CHEST_MIN_SEC;
+    int max_sec = CHEST_MAX_SEC;
+
+    if (min_sec < 1) {
+        min_sec = 1;
+    }
+    if (max_sec < min_sec) {
+        max_sec = min_sec;
+    }
+    return min_sec + (rand() % (max_sec - min_sec + 1));
+}
+
+static MatchTimer *find_match_timer(int match_id) {
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        if (match_timers[i].match_id == match_id) {
+            return &match_timers[i];
+        }
+    }
+    return NULL;
+}
+
+static MatchTimer *alloc_match_timer(int match_id, time_t now, unsigned long tick) {
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        if (match_timers[i].match_id == 0) {
+            match_timers[i].match_id = match_id;
+            match_timers[i].next_chest = now + random_chest_interval();
+            match_timers[i].last_tick = tick;
+            LOG_INFO("Match #%d bat dau theo doi ruong", match_id);
+            return &match_timers[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Theo dõi hẹn giờ và thả rương kho báu định kỳ cho các trận đang hoạt động.
+ * Lưu ý: nếu rương cũ chưa ai mở mà tới hạn thả rương mới thì rương mới sẽ thay thế rương cũ.
+ */
+static void tick_matches(void) {
+    static unsigned long current_tick = 0;
+    current_tick++;
+    if (current_tick == 0) {
+        current_tick = 1;
+    }
+
+    /* [ngoài bài giảng] Dùng time(NULL) lấy thời gian giây hiện tại của hệ thống để so sánh hạn thả rương */
+    time_t now = time(NULL);
+
+    /* Giải phóng các ô timer thuộc trận đã kết thúc */
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        if (match_timers[i].match_id != 0 &&
+            find_match_by_id(match_timers[i].match_id) == NULL) {
+            memset(&match_timers[i], 0, sizeof(match_timers[i]));
+        }
+    }
+
+    /* Duyệt các client active vì game_logic.h không có hàm duyệt trực tiếp mảng match */
+    for (int fd = 0; fd < FD_SETSIZE; fd++) {
+        if (!clients[fd].active) {
+            continue;
+        }
+
+        Match *m = find_match_by_fd(fd, NULL);
+        if (m == NULL) {
+            continue;
+        }
+
+        MatchTimer *timer = find_match_timer(m->match_id);
+        if (timer != NULL && timer->last_tick == current_tick) {
+            continue;
+        }
+
+        if (timer == NULL) {
+            timer = alloc_match_timer(m->match_id, now, current_tick);
+            if (timer == NULL) {
+                LOG_WARN("Het o match_timers cho Match #%d", m->match_id);
+                continue;
+            }
+            /* hook commit 3: broadcast trạng thái đầu trận */
+            continue;
+        }
+
+        timer->last_tick = current_tick;
+
+        if (now >= timer->next_chest) {
+            char msg[MAX_LEN + 1];
+            msg[0] = '\0';
+
+            /* Nếu rương cũ chưa ai mở thì spawn_random_chest() sẽ thay thế bằng rương mới */
+            if (spawn_random_chest(m->match_id, msg, sizeof(msg)) == 0) {
+                Chest *c = get_match_chest(m->match_id);
+                if (c != NULL) {
+                    char chest_payload[MAX_LEN + 1];
+                    int n = snprintf(chest_payload, sizeof(chest_payload),
+                                     "%d|%s|%s", c->id, c->type_name, c->question);
+                    if (n > 0 && (size_t)n < MAX_LEN) {
+                        send_to_match(m, CMD_BROADCAST_CHEST, chest_payload);
+                    } else {
+                        LOG_WARN("Payload CMD_BROADCAST_CHEST vuot MAX_LEN cho Match #%d",
+                                 m->match_id);
+                    }
+                }
+                if (msg[0] != '\0') {
+                    send_to_match(m, CMD_NOTIFY, msg);
+                }
+            } else {
+                LOG_WARN("Khong the tha ruong cho Match #%d", m->match_id);
+            }
+
+            timer->next_chest = now + random_chest_interval();
+        }
+    }
+}
+
+/*
+ * Vòng lặp chính ghép kênh bằng select() kết hợp socket non-blocking (mục 3.1 & 3.5).
+ * Theo bài giảng mục 3.1: socket non-blocking tránh chặn luồng khi accept/recv/send chưa sẵn sàng.
+ */
 static void run_server(int listener) {
     while (!stop_server) {
+        // Theo bài giảng mục 3.5: dựng lại fd_set trước mỗi lần gọi select() vì select() thay đổi tập fd_set
         fd_set read_fds;
         fd_set write_fds;
+        // Theo bài giảng mục 3.5: dùng struct timeval timeout 1 giây để select() không chờ vô hạn
+        // [ngoài bài giảng] Trên Linux select() thay đổi giá trị tv còn lại (bài giảng chỉ nêu fd_set bị thay đổi), nên phải gán lại tv trước mỗi lần gọi
+        struct timeval tv = {1, 0};
         int max_fd = listener;
         int fd;
         int ready;
@@ -758,32 +901,37 @@ static void run_server(int listener) {
             }
         }
 
-        ready = select(max_fd + 1, &read_fds, &write_fds, NULL, NULL);
+        ready = select(max_fd + 1, &read_fds, &write_fds, NULL, &tv);
         if (ready < 0) {
-            if (errno == EINTR) {
+            // [ngoài bài giảng] Khi bị ngắt bởi tín hiệu (errno == EINTR) hoặc đang tắt (stop_server), quay lại đầu vòng kiểm tra stop_server
+            if (stop_server || errno == EINTR) {
                 continue;
             }
             perror("select");
             break;
         }
 
-        if (FD_ISSET(listener, &read_fds)) {
-            accept_clients(listener);
+        if (ready > 0) {
+            if (FD_ISSET(listener, &read_fds)) {
+                accept_clients(listener);
+            }
+
+            for (fd = 0; fd <= max_fd; ++fd) {
+                if (!clients[fd].active) {
+                    continue;
+                }
+                if (FD_ISSET(fd, &read_fds) && read_client(fd) < 0) {
+                    close_client(fd);
+                    continue;
+                }
+                if (clients[fd].active && FD_ISSET(fd, &write_fds) &&
+                    write_client(fd) < 0) {
+                    close_client(fd);
+                }
+            }
         }
 
-        for (fd = 0; fd <= max_fd; ++fd) {
-            if (!clients[fd].active) {
-                continue;
-            }
-            if (FD_ISSET(fd, &read_fds) && read_client(fd) < 0) {
-                close_client(fd);
-                continue;
-            }
-            if (clients[fd].active && FD_ISSET(fd, &write_fds) &&
-                write_client(fd) < 0) {
-                close_client(fd);
-            }
-        }
+        tick_matches();
     }
 }
 
