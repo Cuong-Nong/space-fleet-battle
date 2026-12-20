@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,10 +140,14 @@ static int parse_user_line(const char *line, User *out) {
         return 0;
     }
 
-    /* Kiểm tra và chuyển phần id thành số nguyên dương */
+    /*
+     * Kiểm tra và chuyển phần id thành số nguyên dương hợp lệ trong phạm vi int.
+     * [ngoài bài giảng] Dùng strtol() thay atoi() để phát hiện ký tự thừa và tràn số (ERANGE).
+     */
+    errno = 0;
     char *endptr = NULL;
     long parsed_id = strtol(line, &endptr, 10);
-    if (endptr != sep1 || parsed_id <= 0) {
+    if (errno == ERANGE || endptr != sep1 || parsed_id <= 0 || parsed_id > INT_MAX) {
         return 0;
     }
 
@@ -170,6 +175,10 @@ int auth_find_user(const char *username, User *out) {
         return 0;
     }
 
+    /*
+     * [ngoài bài giảng] Đọc file text bằng fopen/fgets/fclose và phân biệt ENOENT
+     * (chưa có file users.txt) với lỗi đọc file thật (phục vụ bài tập 3.2).
+     */
     FILE *fp = fopen(g_users_file, "r");
     if (fp == NULL) {
         /* File chưa tồn tại thì coi như chưa có user nào */
@@ -224,7 +233,10 @@ int auth_add_user(const char *username, const char *password, int *new_id) {
 
     int next_id = max_id + 1;
 
-    /* Ghi nối vào cuối file; không kiểm tra trùng ở đây (việc của auth_register_core) */
+    /*
+     * [ngoài bài giảng] Ghi nối tài khoản mới bằng fopen("a")/fprintf/fflush/fclose
+     * (không kiểm tra trùng ở đây; việc đó do auth_register_core đảm nhiệm).
+     */
     FILE *afp = fopen(g_users_file, "a");
     if (afp == NULL) {
         return -1;
@@ -294,28 +306,54 @@ int auth_login_core(const char *payload, User *out) {
 }
 
 void handle_register(int fd, char *payload) {
+    if (!session_is_valid_fd(fd)) {
+        return;
+    }
+
     int new_id = 0;
     int rc = auth_register_core(payload, &new_id);
     Packet pkt;
+    // Theo bài giảng mục 4.3: phản hồi lệnh theo mã 3 chữ số (100 OK, 200, 201, 999)
     if (rc == RC_OK) {
         char response[MAX_LEN + 1];
         snprintf(response, sizeof(response), "100 OK|%d", new_id);
         packet_set(&pkt, CMD_OK, response);
+        LOG_INFO("Registered new user_id=%d from fd=%d", new_id, fd);
     } else {
         packet_set(&pkt, CMD_ERROR, rc == RC_USERNAME_EXISTS
                        ? "201 USERNAME EXISTS"
                        : rc == RC_INVALID_FORMAT
                        ? "200 INVALID FORMAT"
                        : "999 UNKNOWN ERROR");
+        LOG_WARN("Register failed from fd=%d (rc=%d)", fd, rc);
     }
     send_packet(fd, &pkt);
 }
 
 void handle_login(int fd, char *payload) {
+    if (!session_is_valid_fd(fd)) {
+        return;
+    }
+
+    Packet pkt;
+    if (session_is_logged_in(fd)) {
+        packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
+        send_packet(fd, &pkt);
+        LOG_WARN("Duplicate LOGIN on already-authenticated fd=%d", fd);
+        return;
+    }
+
     User user;
     int rc = auth_login_core(payload, &user);
-    Packet pkt;
+    // Theo bài giảng mục 4.3: phản hồi đăng nhập theo mã 3 chữ số và lưu trạng thái phiên
     if (rc == RC_OK) {
+        if (session_find_by_username(user.username) >= 0) {
+            packet_set(&pkt, CMD_ERROR, "203 DENIED");
+            send_packet(fd, &pkt);
+            LOG_WARN("Rejected concurrent login for user '%s' from fd=%d",
+                     user.username, fd);
+            return;
+        }
         sessions[fd].is_logged_in = 1;
         sessions[fd].user_id = user.user_id;
         snprintf(sessions[fd].username, sizeof(sessions[fd].username),
@@ -323,34 +361,57 @@ void handle_login(int fd, char *payload) {
         char response[MAX_LEN + 1];
         snprintf(response, sizeof(response), "100 OK|%d", user.user_id);
         packet_set(&pkt, CMD_OK, response);
+        LOG_INFO("User '%s' (id=%d) logged in on fd=%d",
+                 user.username, user.user_id, fd);
     } else {
         packet_set(&pkt, CMD_ERROR, rc == RC_WRONG_CREDENTIALS
                        ? "202 WRONG CREDENTIALS"
                        : rc == RC_INVALID_FORMAT
                        ? "200 INVALID FORMAT"
                        : "999 UNKNOWN ERROR");
+        LOG_WARN("Login failed from fd=%d (rc=%d)", fd, rc);
     }
     send_packet(fd, &pkt);
 }
 
 void handle_logout(int fd) {
+    Packet pkt;
     if (!session_is_logged_in(fd)) {
-        Packet pkt;
         packet_set(&pkt, CMD_ERROR, "204 NOT LOGGED IN");
         send_packet(fd, &pkt);
         return;
     }
+
     int team_slot = team_find_by_member_fd(fd);
     if (team_slot >= 0) {
+        if (teams[team_slot].is_in_match) {
+            packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
+            send_packet(fd, &pkt);
+            LOG_WARN("Blocked LOGOUT for fd=%d while team #%d is in match",
+                     fd, teams[team_slot].team_id);
+            return;
+        }
         if (teams[team_slot].leader_fd == fd) {
-            team_delete(teams[team_slot].team_id);
+            if (team_delete(teams[team_slot].team_id) != 0) {
+                packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
+                send_packet(fd, &pkt);
+                return;
+            }
         } else {
-            team_remove_member(teams[team_slot].team_id, fd);
+            if (team_remove_member(teams[team_slot].team_id, fd) != 0) {
+                packet_set(&pkt, CMD_ERROR, "999 UNKNOWN ERROR");
+                send_packet(fd, &pkt);
+                return;
+            }
         }
     }
+
+    char prev_user[USERNAME_SESSION_MAX];
+    snprintf(prev_user, sizeof(prev_user), "%s", sessions[fd].username);
     session_reset(fd);
     session_open(fd);
-    Packet pkt;
+    // Theo bài giảng mục 4.3: trả "100 OK" khi kết thúc phiên đăng nhập hợp lệ
     packet_set(&pkt, CMD_OK, "100 OK");
     send_packet(fd, &pkt);
+    LOG_INFO("User '%s' logged out from fd=%d", prev_user, fd);
 }
