@@ -3,6 +3,8 @@
 #include "logger.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,18 +23,40 @@ static int valid_team_slot(int slot) {
     return slot >= 0 && slot < MAX_TEAMS;
 }
 
+/* Chuyển chuỗi chỉ gồm chữ số thành số nguyên dương; trả -1 nếu sai định dạng hoặc tràn int */
 static int parse_positive_int(const char *s) {
     char *end;
     long value;
 
-    if (s == NULL || *s == '\0') {
+    if (s == NULL || !isdigit((unsigned char)*s)) {
         return -1;
     }
+    errno = 0;
     value = strtol(s, &end, 10);
-    if (*s == '\0' || *end != '\0' || value <= 0) {
+    if (errno == ERANGE || *end != '\0' || value <= 0 || value > INT_MAX) {
         return -1;
     }
     return (int)value;
+}
+
+/*
+ * Tên đội dài 1..TEAM_NAME_MAX byte, không chỉ gồm dấu cách, không chứa ký tự điều khiển
+ * và không chứa '|' hay ':' (dấu phân tách trong phản hồi LIST_TEAMS).
+ */
+static int valid_team_name(const char *name) {
+    if (name == NULL) {
+        return 0;
+    }
+    size_t len = strlen(name);
+    if (len == 0 || len > TEAM_NAME_MAX || strspn(name, " ") == len) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (iscntrl((unsigned char)name[i]) || name[i] == '|' || name[i] == ':') {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void send_response(int fd, int command_type, const char *payload) {
@@ -80,6 +104,10 @@ int team_get_count(void) {
 }
 
 int team_find_by_id(int team_id) {
+    /* Ô trống có team_id = -1 nên phải loại id không hợp lệ trước khi so sánh */
+    if (team_id <= 0) {
+        return -1;
+    }
     for (int i = 0; i < MAX_TEAMS; i++) {
         if (teams[i].team_id == team_id) {
             return i;
@@ -166,8 +194,7 @@ int team_remove_member(int team_id, int fd) {
 
 int team_create(int leader_fd, const char *team_name) {
     if (!session_is_logged_in(leader_fd) ||
-        team_name == NULL || *team_name == '\0' ||
-        strlen(team_name) > TEAM_NAME_MAX ||
+        !valid_team_name(team_name) ||
         team_find_by_leader_fd(leader_fd) != -1 ||
         team_find_by_member_fd(leader_fd) != -1) {
         return -1;
@@ -240,7 +267,7 @@ void handle_create_team(int fd, char *payload) {
         send_response(fd, CMD_ERROR, "204 NOT LOGGED IN");
         return;
     }
-    if (payload == NULL || *payload == '\0') {
+    if (!valid_team_name(payload)) {
         send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
         return;
     }
@@ -262,15 +289,27 @@ void handle_delete_team(int fd, char *payload) {
         send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
         return;
     }
+    int slot = team_find_by_id(team_id);
+    if (slot < 0) {
+        send_response(fd, CMD_ERROR, "205 NOT FOUND");
+        return;
+    }
     if (!team_is_leader(team_id, fd)) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
-    if (team_delete(team_id) == 0) {
-        send_response(fd, CMD_OK, "100 OK");
-    } else {
+    /* team_delete() xóa sạch ô đội nên phải giữ lại danh sách thành viên để thông báo */
+    Team deleted = teams[slot];
+    if (team_delete(team_id) != 0) {
         send_response(fd, CMD_ERROR, "207 INVALID STATE");
+        return;
     }
+    for (int i = 0; i < deleted.member_count; i++) {
+        if (deleted.member_fds[i] != fd) {
+            send_response(deleted.member_fds[i], CMD_NOTIFY, "TEAM_DELETED");
+        }
+    }
+    send_response(fd, CMD_OK, "100 OK");
 }
 
 void handle_list_teams(int fd, char *payload) {
@@ -295,6 +334,10 @@ void handle_list_teams(int fd, char *payload) {
 
 void handle_list_members(int fd, char *payload) {
     int team_id = parse_positive_int(payload);
+    if (team_id < 0) {
+        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
     int slot = team_find_by_id(team_id);
     if (slot < 0) {
         send_response(fd, CMD_ERROR, "205 NOT FOUND");
