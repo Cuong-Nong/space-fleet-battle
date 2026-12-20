@@ -24,26 +24,32 @@ static void check(const char *name, int condition) {
 
 /* Tạo socket lắng nghe trên 127.0.0.1, cổng 0 để OS tự cấp cổng rảnh */
 static int create_loopback_listener(int *out_port) {
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    // Theo bài giảng mục 2.3: tạo TCP socket với IPPROTO_TCP
+    int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_fd < 0) {
         return -1;
     }
 
+    // [ngoài bài giảng] Dùng setsockopt(SO_REUSEADDR) để tránh lỗi cổng bận khi chạy test lặp lại
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
+    // Theo bài giảng mục 2.2: khai báo sockaddr_in loopback 127.0.0.1 bằng inet_addr()
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    // [ngoài bài giảng] Đặt sin_port = 0 để HĐH tự chọn cổng rảnh cho unit test
     addr.sin_port = 0;
 
+    // Theo bài giảng mục 2.3: gắn địa chỉ với bind() và chuyển sang trạng thái chờ với listen()
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
         listen(listen_fd, 1) < 0) {
         close(listen_fd);
         return -1;
     }
 
+    // [ngoài bài giảng] Dùng getsockname() và ntohs() lấy cổng thực tế HĐH đã cấp
     socklen_t len = sizeof(addr);
     if (getsockname(listen_fd, (struct sockaddr *)&addr, &len) < 0) {
         close(listen_fd);
@@ -56,15 +62,17 @@ static int create_loopback_listener(int *out_port) {
 
 /* Kết nối client loopback tới cổng chỉ định */
 static int connect_loopback(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    // Theo bài giảng mục 2.3: tạo TCP client socket với IPPROTO_TCP
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
         return -1;
     }
 
+    // Theo bài giảng mục 2.2 & 2.3: điền sockaddr_in (127.0.0.1, htons(port)) và gọi connect()
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     addr.sin_port = htons(port);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -77,6 +85,7 @@ static int connect_loopback(int port) {
 
 /* Kiểm tra fd có dữ liệu chờ đọc trong khoảng timeout_ms hay không */
 static int has_pending_data(int fd, int timeout_ms) {
+    // Theo bài giảng mục 3.5: dùng select(), fd_set (FD_ZERO, FD_SET) và struct timeval để theo dõi socket có timeout
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(fd, &rfds);
