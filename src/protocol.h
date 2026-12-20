@@ -60,7 +60,11 @@ typedef enum {
                                "JOIN_APPROVED|team_id", "JOIN_REJECTED|team_id" (gửi người xin vào)
                                "INVITE|team_id|team_name" (gửi người được mời)
                                "INVITE_ACCEPTED|team_id|username",
-                               "INVITE_REJECTED|team_id|username" (gửi đội trưởng) */
+                               "INVITE_REJECTED|team_id|username" (gửi đội trưởng)
+                               "KICKED" (gửi người bị đuổi)
+                               "MEMBER_LEFT|team_id|username",
+                               "MEMBER_KICKED|team_id|username",
+                               "LEADER_CHANGED|team_id|username" (gửi thành viên còn lại) */
     CMD_OK,                 /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
     CMD_ERROR               /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
 } CommandType;

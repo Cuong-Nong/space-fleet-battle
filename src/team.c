@@ -193,6 +193,20 @@ int team_add_member(int team_id, int fd) {
     return 0;
 }
 
+/* Đưa một ô đội về trạng thái trống và hủy mọi yêu cầu đang chờ của đội đó */
+static void clear_team_slot(int slot) {
+    teams[slot].team_id = -1;
+    teams[slot].leader_fd = -1;
+    teams[slot].member_count = 0;
+    teams[slot].team_name[0] = '\0';
+    teams[slot].is_in_match = 0;
+    for (int i = 0; i < TEAM_MAX_MEMBERS; i++) {
+        teams[slot].member_fds[i] = -1;
+    }
+    /* team_id sẽ được dùng lại nên yêu cầu của đội cũ không được áp dụng cho đội mới */
+    memset(pending_requests[slot], 0, sizeof(pending_requests[slot]));
+}
+
 int team_remove_member(int team_id, int fd) {
     int slot = team_find_by_id(team_id);
     if (!valid_team_slot(slot)) {
@@ -207,6 +221,15 @@ int team_remove_member(int team_id, int fd) {
             teams[slot].member_fds[teams[slot].member_count] = -1;
             if (session_is_valid_fd(fd)) {
                 sessions[fd].team_id = -1;
+            }
+            if (teams[slot].member_count == 0) {
+                clear_team_slot(slot);
+                LOG_INFO("Team #%d disbanded: no members left", team_id);
+            } else if (teams[slot].leader_fd == fd) {
+                /* Mảng giữ thứ tự vào đội nên phần tử đầu là thành viên kế tiếp */
+                teams[slot].leader_fd = teams[slot].member_fds[0];
+                LOG_INFO("Team #%d leader changed: fd=%d -> fd=%d",
+                         team_id, fd, teams[slot].leader_fd);
             }
             return 0;
         }
@@ -269,22 +292,57 @@ int team_delete(int team_id) {
             sessions[fd].team_id = -1;
         }
     }
-    teams[slot].team_id = -1;
-    teams[slot].leader_fd = -1;
-    teams[slot].member_count = 0;
-    teams[slot].team_name[0] = '\0';
-    teams[slot].is_in_match = 0;
-    for (int i = 0; i < TEAM_MAX_MEMBERS; i++) {
-        teams[slot].member_fds[i] = -1;
-    }
-    /* team_id sẽ được dùng lại nên yêu cầu của đội cũ không được áp dụng cho đội mới */
-    memset(pending_requests[slot], 0, sizeof(pending_requests[slot]));
+    clear_team_slot(slot);
     LOG_INFO("Team #%d deleted", team_id);
     return 0;
 }
 
 int delete_team(int team_id) {
     return team_delete(team_id);
+}
+
+/* Gửi cùng một thông báo cho mọi thành viên hiện tại của đội */
+static void notify_team(int slot, const char *message) {
+    for (int i = 0; i < teams[slot].member_count; i++) {
+        send_response(teams[slot].member_fds[i], CMD_NOTIFY, message);
+    }
+}
+
+int team_leave(int fd) {
+    int slot = team_find_by_member_fd(fd);
+    if (slot < 0) {
+        return -1;
+    }
+    int team_id = teams[slot].team_id;
+    int was_leader = (teams[slot].leader_fd == fd);
+    char message[MAX_LEN + 1];
+    snprintf(message, sizeof(message), "MEMBER_LEFT|%d|%s",
+             team_id, sessions[fd].username);
+
+    if (team_remove_member(team_id, fd) != 0) {
+        return -1;
+    }
+    if (teams[slot].team_id != team_id) {
+        return 0; /* Người cuối cùng rời đi, đội đã giải tán */
+    }
+    notify_team(slot, message);
+    if (!was_leader) {
+        return 0;
+    }
+
+    int leader_fd = teams[slot].leader_fd;
+    snprintf(message, sizeof(message), "LEADER_CHANGED|%d|%s",
+             team_id, sessions[leader_fd].username);
+    notify_team(slot, message);
+    /* Đội trưởng mới chưa từng thấy các đơn đang chờ nên cần chuyển tiếp lại */
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (pending_requests[slot][i] & PENDING_JOIN) {
+            snprintf(message, sizeof(message), "JOIN_REQUEST|%d|%s",
+                     team_id, sessions[i].username);
+            send_response(leader_fd, CMD_NOTIFY, message);
+        }
+    }
+    return 0;
 }
 
 void handle_create_team(int fd, char *payload) {
@@ -507,15 +565,11 @@ void handle_invite_accept(int fd, char *payload) {
 void handle_leave_team(int fd, char *payload) {
     (void)payload;
     int slot = team_find_by_member_fd(fd);
-    if (slot < 0) {
+    if (slot < 0 || teams[slot].is_in_match) {
         send_response(fd, CMD_ERROR, "207 INVALID STATE");
         return;
     }
-    if (teams[slot].leader_fd == fd) {
-        send_response(fd, CMD_ERROR, "203 DENIED");
-        return;
-    }
-    if (team_remove_member(teams[slot].team_id, fd) == 0) {
+    if (team_leave(fd) == 0) {
         send_response(fd, CMD_OK, "100 OK");
     } else {
         send_response(fd, CMD_ERROR, "999 UNKNOWN ERROR");
@@ -523,22 +577,38 @@ void handle_leave_team(int fd, char *payload) {
 }
 
 void handle_kick_member(int fd, char *payload) {
+    if (payload == NULL || *payload == '\0') {
+        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
     int slot = team_find_by_leader_fd(fd);
     if (slot < 0) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
-    if (payload == NULL || *payload == '\0') {
-        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+    if (teams[slot].is_in_match) {
+        send_response(fd, CMD_ERROR, "207 INVALID STATE");
         return;
     }
     int target_fd = session_find_by_username(payload);
-    if (target_fd < 0 ||
-        target_fd == fd ||
-        team_remove_member(teams[slot].team_id, target_fd) != 0) {
+    /* Đội trưởng muốn rời đội phải dùng LEAVE_TEAM */
+    if (target_fd == fd) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
+    }
+    int team_id = teams[slot].team_id;
+    if (target_fd < 0 || team_remove_member(team_id, target_fd) != 0) {
         send_response(fd, CMD_ERROR, "205 NOT FOUND");
         return;
     }
     send_response(target_fd, CMD_NOTIFY, "KICKED");
+    char message[MAX_LEN + 1];
+    snprintf(message, sizeof(message), "MEMBER_KICKED|%d|%s",
+             team_id, sessions[target_fd].username);
+    for (int i = 0; i < teams[slot].member_count; i++) {
+        if (teams[slot].member_fds[i] != fd) {
+            send_response(teams[slot].member_fds[i], CMD_NOTIFY, message);
+        }
+    }
     send_response(fd, CMD_OK, "100 OK");
 }

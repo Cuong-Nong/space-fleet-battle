@@ -326,6 +326,99 @@ static void test_team_invite(void) {
     players_close();
 }
 
+/* Tạo đội 1 gồm p0 (đội trưởng), p1, p2 */
+static void make_full_team(void) {
+    team_create(players[0].server_fd, "Xanh");
+    team_add_member(1, players[1].server_fd);
+    team_add_member(1, players[2].server_fd);
+}
+
+static void test_team_leave_kick(void) {
+    if (players_open() != 0) {
+        check("Tao nguoi choi gia lap", 0);
+        return;
+    }
+    check("LEAVE_TEAM khi chua co doi tra 207",
+          replies(handle_leave_team, 0, "", CMD_ERROR, "207 INVALID STATE"));
+
+    /* Đuổi thành viên */
+    make_full_team();
+    replies(handle_create_team, 3, "Do", CMD_OK, "100 OK|2");
+    check("KICK_MEMBER payload rong tra 200",
+          replies(handle_kick_member, 0, "", CMD_ERROR, "200 INVALID FORMAT"));
+    check("KICK_MEMBER boi thanh vien thuong tra 203",
+          replies(handle_kick_member, 1, "p2", DENIED));
+    check("KICK_MEMBER chinh minh tra 203", replies(handle_kick_member, 0, "p0", DENIED));
+    check("KICK_MEMBER nguoi khong online hoac o doi khac tra 205",
+          replies(handle_kick_member, 0, "khongco", CMD_ERROR, "205 NOT FOUND") &&
+          replies(handle_kick_member, 0, "p3", CMD_ERROR, "205 NOT FOUND"));
+    teams[0].is_in_match = 1;
+    check("KICK_MEMBER/LEAVE_TEAM khi dang trong tran tra 207",
+          replies(handle_kick_member, 0, "p1", CMD_ERROR, "207 INVALID STATE") &&
+          replies(handle_leave_team, 1, "", CMD_ERROR, "207 INVALID STATE"));
+    teams[0].is_in_match = 0;
+    check("KICK_MEMBER hop le bao cho ca doi",
+          replies(handle_kick_member, 0, "p1", OK) &&
+          received(1, CMD_NOTIFY, "KICKED") &&
+          received(2, CMD_NOTIFY, "MEMBER_KICKED|1|p1"));
+    check("Mang member_fds duoc don lai sau khi kick",
+          teams[0].member_count == 2 &&
+          teams[0].member_fds[0] == players[0].server_fd &&
+          teams[0].member_fds[1] == players[2].server_fd &&
+          teams[0].member_fds[2] == -1);
+    check("Nguoi bi kick ve LOBBY",
+          session_get_state(players[1].server_fd) == STATE_LOBBY);
+
+    /* Thành viên thường rời đội */
+    check("LEAVE_TEAM boi thanh vien thuong",
+          replies(handle_leave_team, 2, "", OK) &&
+          received(0, CMD_NOTIFY, "MEMBER_LEFT|1|p2") &&
+          session_get_state(players[2].server_fd) == STATE_LOBBY &&
+          team_is_leader(1, players[0].server_fd));
+
+    /* Đội trưởng rời đội khi đang có đơn chờ duyệt */
+    team_add_member(1, players[1].server_fd);
+    replies(handle_join_request, 4, "1", OK);
+    received(0, CMD_NOTIFY, "JOIN_REQUEST|1|p4");
+    check("Doi truong LEAVE_TEAM: quyen chuyen cho thanh vien ke tiep",
+          replies(handle_leave_team, 0, "", OK) &&
+          received(1, CMD_NOTIFY, "MEMBER_LEFT|1|p0") &&
+          received(1, CMD_NOTIFY, "LEADER_CHANGED|1|p1") &&
+          team_is_leader(1, players[1].server_fd) &&
+          session_get_state(players[0].server_fd) == STATE_LOBBY);
+    check("Doi truong moi nhan lai don dang cho va duyet duoc",
+          received(1, CMD_NOTIFY, "JOIN_REQUEST|1|p4") &&
+          replies(handle_join_approve, 1, "p4|1", OK) &&
+          received(4, CMD_NOTIFY, "JOIN_APPROVED|1"));
+    check("Doi truong cu mat quyen", replies(handle_kick_member, 0, "p4", DENIED));
+
+    /* Đăng xuất cũng chuyển quyền; người cuối cùng rời đi thì giải tán */
+    check("Doi truong LOGOUT: quyen chuyen cho thanh vien ke tiep",
+          (handle_logout(players[1].server_fd), received(1, OK)) &&
+          received(4, CMD_NOTIFY, "MEMBER_LEFT|1|p1") &&
+          received(4, CMD_NOTIFY, "LEADER_CHANGED|1|p4") &&
+          team_is_leader(1, players[4].server_fd));
+    check("Nguoi cuoi cung roi di thi doi giai tan",
+          replies(handle_leave_team, 4, "", OK) && team_find_by_id(1) == -1 &&
+          team_get_count() == 1);
+
+    /* Rớt mạng giữa trận: đội không được giữ lại fd đã đóng */
+    team_add_member(2, players[0].server_fd);
+    teams[team_find_by_id(2)].is_in_match = 1;
+    check("Doi truong rot mang giua tran: quyen duoc chuyen",
+          team_leave(players[3].server_fd) == 0 &&
+          team_find_by_member_fd(players[3].server_fd) == -1 &&
+          team_is_leader(2, players[0].server_fd) &&
+          received(0, CMD_NOTIFY, "MEMBER_LEFT|2|p3") &&
+          received(0, CMD_NOTIFY, "LEADER_CHANGED|2|p0"));
+    check("Ca doi rot mang giua tran thi doi giai tan",
+          team_leave(players[0].server_fd) == 0 && team_get_count() == 0);
+    check("team_leave khi khong co doi tra -1", team_leave(players[0].server_fd) == -1);
+
+    check("Khong con goi tin thua (roi doi, kick)", no_pending_packets());
+    players_close();
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE TEAM (TEST TEAM)\n");
@@ -363,6 +456,7 @@ int main(void) {
     test_team_crud();
     test_team_join();
     test_team_invite();
+    test_team_leave_kick();
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_team: %d PASS, %d FAIL\n",

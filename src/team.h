@@ -25,7 +25,18 @@ int team_find_by_member_fd(int member_fd);
 int team_is_leader(int team_id, int fd);
 int team_is_member(int team_id, int fd);
 int team_add_member(int team_id, int fd);
+
+/*
+ * Xóa fd khỏi đội và dồn mảng member_fds. Nếu fd là đội trưởng thì thành viên kế tiếp lên thay;
+ * nếu không còn ai thì đội bị giải tán. Trả 0 nếu ok, -1 nếu fd không thuộc đội.
+ */
 int team_remove_member(int team_id, int fd);
+
+/*
+ * Cho fd rời đội hiện tại (rời đội, đăng xuất, rớt mạng) và báo cho các thành viên còn lại.
+ * Phải gọi trước session_reset(fd). Trả 0 nếu ok, -1 nếu fd không ở trong đội nào.
+ */
+int team_leave(int fd);
 
 /* Hủy mọi lời mời và đơn xin của fd; gọi khi đăng xuất/mất kết nối vì fd sẽ được dùng lại */
 void team_clear_requests(int fd);
