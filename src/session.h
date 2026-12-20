@@ -3,7 +3,7 @@
 
 #include <sys/select.h>
 
-/* Số kết nối tối đa trùng với giới hạn của select() */
+// Theo bài giảng mục 3.5: fd_set của select() có giới hạn FD_SETSIZE (thường 1024)
 #define MAX_CLIENTS FD_SETSIZE
 #define USERNAME_SESSION_MAX 32
 
@@ -25,7 +25,10 @@ typedef struct {
     int is_in_game;
 } Session;
 
-/* Mảng phiên toàn cục, chỉ số mảng chính là socket fd */
+/*
+ * [ngoài bài giảng] Mảng phiên toàn cục ánh xạ trực tiếp theo chỉ số socket fd để tra cứu O(1);
+ * bài giảng mục 3.1 dùng mảng clients[] lưu danh sách fd rồi duyệt tuyến tính.
+ */
 extern Session sessions[MAX_CLIENTS];
 
 /* Đặt mọi ô trong mảng sessions về trạng thái trống */
