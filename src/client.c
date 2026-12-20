@@ -106,6 +106,10 @@ static void print_help(void) {
         if (entry->can_send && visible(entry->cmd))
             printf("  %-18s %s\n", entry->name, entry->payload_fmt);
     }
+    if (screen == MATCH) {
+        puts("BUY_ITEM: 1 dan 30mm, 2 laze, 3 nguon laze, 4 ten lua, 5/6 giap");
+        puts("ATTACK: 1 phao 30mm, 2 laze, 3 ten lua");
+    }
     puts("HELP: xem menu | QUIT: thoat");
 }
 
@@ -320,8 +324,44 @@ static void input_byte(Input *input, unsigned char c, int tty) {
     }
 }
 
+/* A legacy update is one player, with aggregate armor. An extended
+ * update describes the recipient and lists opposing targets. */
+static int show_state(const char *payload) {
+    char copy[MAX_LEN + 1];
+    strcpy(copy, payload);
+    char *fields[7] = {copy};
+    size_t count = 1;
+    for (char *p = copy; *p; ++p) {
+        if (*p == '|') {
+            if (count == 7) return 0;
+            *p = '\0';
+            fields[count++] = p + 1;
+        } else if ((unsigned char)*p < 32 || *p == 127) {
+            return 0;
+        }
+    }
+    if ((count != 4 && count != 7) || !fields[0][0]) return 0;
+    for (size_t i = 1; i <= (count == 4 ? 3u : 4u); ++i) {
+        if (!*fields[i] || fields[i][strspn(fields[i], "0123456789")]) return 0;
+    }
+    puts("=== CHIEN TRUONG ===");
+    printf("%-20s | %-6s | %-9s | %-6s | %s\n",
+           "Phi cong", "HP", count == 4 ? "Tong giap" : "Giap 1", "Giap 2", "Coin");
+    printf("%-20s | %-6s | %-9s | %-6s | %s\n",
+           fields[0], fields[1], fields[2], count == 4 ? "-" : fields[4], fields[3]);
+    if (count == 7) {
+        printf("Vu khi / Dan: %s\n", *fields[5] ? fields[5] : "-");
+        printf("Muc tieu dich: %s\n", *fields[6] ? fields[6] : "-");
+    }
+    return 1;
+}
+
 static void show_packet(const Packet *packet) {
     update_screen(packet);
+    if (packet->header.command_type == CMD_STATE_UPDATE) {
+        if (!show_state(packet->payload)) puts("STATE_UPDATE khong hop le.");
+        return;
+    }
     const char *name = find_name_by_cmd(packet->header.command_type);
     printf("[SERVER] %s %s\n", name ? name : "UNKNOWN", packet->payload);
 }
