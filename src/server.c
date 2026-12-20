@@ -52,14 +52,9 @@ static void close_client(int fd) {
         return;
     }
 
-    int team_slot = team_find_by_member_fd(fd);
-    if (team_slot >= 0) {
-        if (teams[team_slot].leader_fd == fd) {
-            team_delete(teams[team_slot].team_id);
-        } else {
-            team_remove_member(teams[team_slot].team_id, fd);
-        }
-    }
+    /* Rớt mạng: rời đội kể cả khi đang trong trận để đội không giữ fd đã đóng */
+    team_leave(fd);
+    team_clear_requests(fd);
     session_reset(fd);
     close(fd);
     memset(&clients[fd], 0, sizeof(clients[fd]));
@@ -154,6 +149,12 @@ static int process_packet(Client *client, int fd) {
             break;
         case CMD_KICK_MEMBER:
             handle_kick_member(fd, payload);
+            break;
+        case CMD_CHALLENGE:
+            handle_challenge(fd, payload);
+            break;
+        case CMD_CHALLENGE_ACCEPT:
+            handle_challenge_accept(fd, payload);
             break;
         default:
             packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
