@@ -1,9 +1,21 @@
 #include "logger.h"
 
+#include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
+
+#define LOG_TEST_THREADS 4
+#define LOG_TEST_PER_THREAD 5
+
+static void *log_worker(void *arg) {
+    int tid = *(int *)arg;
+    for (int i = 0; i < LOG_TEST_PER_THREAD; i++) {
+        LOG_INFO("Thread %d ghi log dong %d", tid, i);
+    }
+    return NULL;
+}
 
 /*
  * Kiểm tra cấu trúc thời gian và nhãn log cố định:
@@ -52,13 +64,30 @@ int main(void) {
     printf("   KIỂM THỬ MODULE LOGGER (TEST LOGGER)\n");
     printf("============================================================\n");
 
-    /* 1. Ghi vài dòng log mẫu với các mức độ khác nhau */
+    /* 1. Ghi vài dòng log mẫu qua cả macro LOG_* và hàm log_event() trực tiếp */
     LOG_INFO("Khoi dong module test logger: ID=%d", 1001);
     LOG_WARN("Canh bao thu nghiem: Tai nguyen sap day (%d%%)", 85);
     LOG_ERROR("Loi he thong mo phong: Mat ket noi toi cong %d", 8080);
+    log_event("INFO", "Kiem tra goi truc tiep ham log_event()");
+
+    /* 2. Kiểm thử ghi log đa luồng để xác minh mutex trong logger.c */
+    // Theo bài giảng mục 3.4: dùng pthread_create() và pthread_join() chạy nhiều luồng đồng thời
+    pthread_t workers[LOG_TEST_THREADS];
+    int worker_ids[LOG_TEST_THREADS];
+    for (int i = 0; i < LOG_TEST_THREADS; i++) {
+        worker_ids[i] = i + 1;
+        if (pthread_create(&workers[i], NULL, log_worker, &worker_ids[i]) != 0) {
+            printf("[FAIL] Khong tao duoc luong test logger.\n");
+            return 1;
+        }
+    }
+    for (int i = 0; i < LOG_TEST_THREADS; i++) {
+        pthread_join(workers[i], NULL);
+    }
+
     LOG_INFO("Kiem tra dong log cuoi cung: Hoan tat ghi log test");
 
-    /* 2. Đọc lại file logs/server.log để kiểm tra dòng cuối cùng */
+    /* 3. [ngoài bài giảng] Đọc lại file logs/server.log bằng fopen/fgets/fclose để kiểm tra định dạng */
     FILE *fp = fopen("logs/server.log", "r");
     if (fp == NULL) {
         printf("[FAIL] Khong the mo file logs/server.log de kiem tra.\n");
@@ -67,29 +96,44 @@ int main(void) {
 
     char line_buf[1024];
     char last_line[1024] = {0};
+    int direct_found = 0;
+    int mt_valid_count = 0;
 
     while (fgets(line_buf, sizeof(line_buf), fp) != NULL) {
-        /* Bỏ ký tự xuống dòng ở cuối nếu có */
+        /* Bỏ toàn bộ ký tự xuống dòng '\n' và '\r' ở cuối dòng */
         size_t l = strlen(line_buf);
-        if (l > 0 && (line_buf[l - 1] == '\n' || line_buf[l - 1] == '\r')) {
-            line_buf[l - 1] = '\0';
+        while (l > 0 && (line_buf[l - 1] == '\n' || line_buf[l - 1] == '\r')) {
+            line_buf[--l] = '\0';
+        }
+        if (strstr(line_buf, "Kiem tra goi truc tiep ham log_event()") != NULL &&
+            verify_log_format(line_buf, "INFO", "Kiem tra goi truc tiep ham log_event()")) {
+            direct_found = 1;
+        }
+        if (strstr(line_buf, "ghi log dong ") != NULL &&
+            verify_log_format(line_buf, "INFO", "ghi log dong ")) {
+            mt_valid_count++;
         }
         strncpy(last_line, line_buf, sizeof(last_line) - 1);
+        last_line[sizeof(last_line) - 1] = '\0';
     }
     fclose(fp);
 
-    /* 3. Kiểm tra định dạng của dòng log cuối cùng */
+    /* 4. Kiểm tra kết quả cả 3 ca: định dạng dòng cuối, log_event trực tiếp, và đa luồng */
     int is_valid = verify_log_format(last_line, "INFO", "Kiem tra dong log cuoi cung: Hoan tat ghi log test");
+    int mt_ok = (mt_valid_count >= LOG_TEST_THREADS * LOG_TEST_PER_THREAD);
 
-    if (is_valid) {
-        printf("[PASS] Ca kiem thu Logger: Dinh dang thoi gian va level hop le.\n");
+    if (is_valid && direct_found && mt_ok) {
+        printf("[PASS] Ca 1: Dinh dang thoi gian va level hop le.\n");
+        printf("[PASS] Ca 2: Goi truc tiep log_event() thanh cong.\n");
+        printf("[PASS] Ca 3: Ghi log da luong an toan (%d dong hop le).\n", mt_valid_count);
         printf("       Dong cuoi doc duoc: \"%s\"\n", last_line);
         printf("============================================================\n");
-        printf("Ket qua: 1/1 ca kiem thu Logger THANH CONG (PASS).\n");
+        printf("Ket qua: 3/3 ca kiem thu Logger THANH CONG (PASS).\n");
         printf("============================================================\n");
         return 0;
     } else {
-        printf("[FAIL] Ca kiem thu Logger: Dinh dang dong log khong dung yeu cau.\n");
+        printf("[FAIL] Ca kiem thu Logger that bai (format=%d, direct=%d, mt_count=%d).\n",
+               is_valid, direct_found, mt_valid_count);
         printf("       Dong cuoi nhan duoc: \"%s\"\n", last_line);
         return 1;
     }
