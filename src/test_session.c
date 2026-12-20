@@ -97,6 +97,39 @@ static int has_pending_data(int fd, int timeout_ms) {
     return select(fd + 1, &rfds, NULL, NULL, &tv);
 }
 
+/*
+ * Thử mọi mã lệnh ở trạng thái hiện tại của server_fd. Lệnh trong allowed (kết thúc bằng 0)
+ * phải được phép; mọi lệnh khác phải bị chặn và client nhận đúng mã lỗi.
+ */
+static int state_allows_only(int server_fd, int client_fd,
+                             const int *allowed, const char *error_code) {
+    int ok = 1;
+    for (int cmd = CMD_REGISTER; cmd <= CMD_ERROR; cmd++) {
+        int expected = 0;
+        for (const int *p = allowed; *p != 0; p++) {
+            if (*p == cmd) {
+                expected = 1;
+            }
+        }
+        int actual = check_auth(server_fd, cmd);
+        if (actual != expected) {
+            printf("       lenh %d: mong doi %d, nhan %d\n", cmd, expected, actual);
+            ok = 0;
+        }
+        if (actual == 0) {
+            Packet pkt;
+            if (has_pending_data(client_fd, 1000) <= 0 ||
+                recv_packet(client_fd, &pkt) <= 0 ||
+                pkt.header.command_type != CMD_ERROR ||
+                strncmp(pkt.payload, error_code, 3) != 0) {
+                printf("       lenh %d: khong nhan duoc ma %s\n", cmd, error_code);
+                ok = 0;
+            }
+        }
+    }
+    return ok && has_pending_data(client_fd, 50) == 0;
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE SESSION (TEST SESSION)\n");
@@ -186,6 +219,42 @@ int main(void) {
               check_auth(server_fd, CMD_CREATE_TEAM) == 1);
         check("(c) Client khong nhan them goi nao khi duoc phep",
               has_pending_data(client_fd, 50) == 0);
+
+        /* (e) Bảng phân quyền đầy đủ theo từng trạng thái */
+        static const int connected_cmds[] = {CMD_REGISTER, CMD_LOGIN, 0};
+        static const int lobby_cmds[] = {
+            CMD_LOGOUT, CMD_LIST_TEAMS, CMD_LIST_MEMBERS,
+            CMD_CREATE_TEAM, CMD_JOIN_REQUEST, CMD_INVITE_ACCEPT, 0};
+        static const int team_cmds[] = {
+            CMD_LOGOUT, CMD_LIST_TEAMS, CMD_LIST_MEMBERS, CMD_DELETE_TEAM,
+            CMD_JOIN_APPROVE, CMD_INVITE, CMD_LEAVE_TEAM, CMD_KICK_MEMBER,
+            CMD_CHALLENGE, CMD_CHALLENGE_ACCEPT, CMD_START_GAME, 0};
+        static const int match_cmds[] = {
+            CMD_CHEST_ANSWER, CMD_BUY_ITEM, CMD_ATTACK, CMD_REPAIR, 0};
+
+        session_open(server_fd);
+        check("(e) CONNECTED chi cho REGISTER/LOGIN, con lai 204",
+              session_get_state(server_fd) == STATE_CONNECTED &&
+              state_allows_only(server_fd, client_fd, connected_cmds, "204"));
+
+        sessions[server_fd].is_logged_in = 1;
+        check("(e) LOBBY chi cho lenh sanh, con lai 207",
+              session_get_state(server_fd) == STATE_LOBBY &&
+              state_allows_only(server_fd, client_fd, lobby_cmds, "207"));
+
+        sessions[server_fd].team_id = 1;
+        check("(e) IN_TEAM chi cho lenh doi, con lai 207",
+              session_get_state(server_fd) == STATE_IN_TEAM &&
+              state_allows_only(server_fd, client_fd, team_cmds, "207"));
+
+        sessions[server_fd].is_in_game = 1;
+        check("(e) IN_MATCH chi cho lenh tran dau, con lai 207",
+              session_get_state(server_fd) == STATE_IN_MATCH &&
+              state_allows_only(server_fd, client_fd, match_cmds, "207"));
+
+        sessions[server_fd].is_in_game = 0;
+        check("(e) Het tran quay ve IN_TEAM",
+              session_get_state(server_fd) == STATE_IN_TEAM);
 
         session_reset(server_fd);
     }

@@ -20,7 +20,7 @@
   ```bash
   make all
   ```
-- Biên dịch và chạy bộ kiểm thử tự động (test_engine, test_logger, test_protocol, test_session, test_team):
+- Biên dịch và chạy bộ kiểm thử tự động (test_auth, test_engine, test_logger, test_protocol, test_session, test_team):
   ```bash
   make test
   ```
