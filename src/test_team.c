@@ -1,5 +1,6 @@
 #include "team.h"
 #include "auth.h"
+#include "game_logic.h"
 #include "session.h"
 
 #include <stdio.h>
@@ -419,6 +420,133 @@ static void test_team_leave_kick(void) {
     players_close();
 }
 
+/* Trả 1 nếu p0..p3 đều ở trạng thái state */
+static int four_players_in(SessionState state) {
+    for (int i = 0; i < 4; i++) {
+        if (session_get_state(players[i].server_fd) != state) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_team_challenge(void) {
+    if (players_open() != 0) {
+        check("Tao nguoi choi gia lap", 0);
+        return;
+    }
+    /* Đội 1: p0, p1; đội 2: p2, p3; đội 3: p4 */
+    team_create(players[0].server_fd, "Xanh");
+    team_add_member(1, players[1].server_fd);
+    team_create(players[2].server_fd, "Do");
+    team_add_member(2, players[3].server_fd);
+    team_create(players[4].server_fd, "Vang");
+
+    check("CHALLENGE id sai dinh dang tra 200",
+          replies(handle_challenge, 0, "abc", CMD_ERROR, "200 INVALID FORMAT"));
+    check("CHALLENGE boi thanh vien thuong tra 203",
+          replies(handle_challenge, 1, "2", DENIED));
+    check("CHALLENGE doi khong ton tai tra 205",
+          replies(handle_challenge, 0, "9", CMD_ERROR, "205 NOT FOUND"));
+    check("CHALLENGE chinh doi minh tra 203", replies(handle_challenge, 0, "1", DENIED));
+    check("CHALLENGE_ACCEPT khi khong duoc thach dau tra 203",
+          replies(handle_challenge_accept, 2, "1|1", DENIED));
+    check("CHALLENGE hop le duoc chuyen toi doi truong",
+          replies(handle_challenge, 0, "2", OK) &&
+          received(2, CMD_NOTIFY, "CHALLENGE|1|Xanh"));
+    check("CHALLENGE gui lai khi dang cho tra 203",
+          replies(handle_challenge, 0, "2", DENIED));
+    check("CHALLENGE_ACCEPT sai dinh dang tra 200",
+          replies(handle_challenge_accept, 2, "1|x", CMD_ERROR, "200 INVALID FORMAT") &&
+          replies(handle_challenge_accept, 2, "x|1", CMD_ERROR, "200 INVALID FORMAT"));
+    check("Chi doi truong doi bi thach dau moi tra loi duoc",
+          replies(handle_challenge_accept, 3, "1|1", DENIED) &&
+          replies(handle_challenge_accept, 4, "1|1", DENIED) &&
+          replies(handle_challenge_accept, 0, "1|1", DENIED));
+    check("CHALLENGE_ACCEPT tu choi",
+          replies(handle_challenge_accept, 2, "1|0", OK) &&
+          received(0, CMD_NOTIFY, "CHALLENGE_REJECTED|2|Do") &&
+          four_players_in(STATE_IN_TEAM));
+    check("Loi thach dau da tu choi khong dung lai duoc",
+          replies(handle_challenge_accept, 2, "1|1", DENIED));
+
+    /* Đội trưởng đội 2 rời đi khi có lời thách đấu đang chờ: p3 lên thay và nhận lại lời thách đấu */
+    replies(handle_challenge, 0, "2", OK);
+    received(2, CMD_NOTIFY, "CHALLENGE|1|Xanh");
+    replies(handle_challenge, 4, "1", OK);
+    received(0, CMD_NOTIFY, "CHALLENGE|3|Vang");
+    check("Doi truong moi nhan lai loi thach dau dang cho",
+          replies(handle_leave_team, 2, "", OK) &&
+          received(3, CMD_NOTIFY, "MEMBER_LEFT|2|p2") &&
+          received(3, CMD_NOTIFY, "LEADER_CHANGED|2|p3") &&
+          received(3, CMD_NOTIFY, "CHALLENGE|1|Xanh"));
+    team_add_member(2, players[2].server_fd);
+
+    /* Hết chỗ tạo trận thì không được khóa đội */
+    int fake_fd = 900;
+    int fake_ids[MAX_MATCHES];
+    int fake_count = 0;
+    Match *fake;
+    while (fake_count < MAX_MATCHES &&
+           (fake = create_match(90, &fake_fd, 1, 91, &fake_fd, 1)) != NULL) {
+        fake_ids[fake_count++] = fake->match_id;
+    }
+    check("Het cho tao tran tra 999 va khong khoa doi",
+          replies(handle_challenge_accept, 3, "1|1", CMD_ERROR, "999 UNKNOWN ERROR") &&
+          four_players_in(STATE_IN_TEAM) && !teams[0].is_in_match);
+    for (int i = 0; i < fake_count; i++) {
+        destroy_match(fake_ids[i]);
+    }
+
+    /* Chấp nhận: tạo trận và khóa trạng thái */
+    call(handle_challenge_accept, 3, "1|1");
+    Match *match = find_match_by_fd(players[0].server_fd, NULL);
+    check("CHALLENGE_ACCEPT goi create_match voi du 2 doi",
+          match != NULL && match->team1_id == 1 && match->team2_id == 2 &&
+          match->ship_count == 4 &&
+          find_match_by_fd(players[2].server_fd, NULL) == match);
+    int match_id = match != NULL ? match->match_id : -1;
+    char start[64];
+    snprintf(start, sizeof(start), "MATCH_START|%d|1|2", match_id);
+    int started = 1;
+    for (int i = 0; i < 4; i++) {
+        started &= received(i, CMD_NOTIFY, start);
+    }
+    check("Ca 2 doi nhan MATCH_START", started && received(3, OK));
+    check("Ca 2 doi bi khoa o IN_MATCH", four_players_in(STATE_IN_MATCH) &&
+          teams[0].is_in_match && teams[1].is_in_match);
+    check("Nguoi ngoai tran khong bi anh huong",
+          session_get_state(players[4].server_fd) == STATE_IN_TEAM);
+    check("Thach dau doi dang trong tran tra 207",
+          replies(handle_challenge, 4, "2", CMD_ERROR, "207 INVALID STATE"));
+    check("Vao tran thi loi thach dau khac bi huy",
+          replies(handle_challenge_accept, 0, "3|1", DENIED));
+
+    /* Kết thúc trận: trở về đội và đấu lại được */
+    check("team_finish_match tran khong ton tai tra -1", team_finish_match(-5, 1) == -1);
+    int finished = team_finish_match(match_id, 1) == 0;
+    for (int i = 0; i < 4; i++) {
+        finished &= received(i, CMD_GAME_OVER, "1");
+    }
+    check("Ket thuc tran: ca 2 doi nhan GAME_OVER", finished);
+    check("Ket thuc tran: tro ve IN_TEAM va dong match",
+          four_players_in(STATE_IN_TEAM) && !teams[0].is_in_match &&
+          !teams[1].is_in_match && find_match_by_id(match_id) == NULL);
+    check("Dau lai duoc sau khi ket thuc tran",
+          replies(handle_challenge, 3, "1", OK) &&
+          received(0, CMD_NOTIFY, "CHALLENGE|2|Do"));
+
+    /* Đội bị xóa thì lời thách đấu không được áp dụng cho đội mới dùng lại id */
+    team_delete(2);
+    team_create(players[2].server_fd, "Moi");
+    check("Loi thach dau cua doi da xoa het hieu luc",
+          team_is_leader(2, players[2].server_fd) &&
+          replies(handle_challenge_accept, 0, "2|1", DENIED));
+
+    check("Khong con goi tin thua (thach dau)", no_pending_packets());
+    players_close();
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE TEAM (TEST TEAM)\n");
@@ -457,6 +585,7 @@ int main(void) {
     test_team_join();
     test_team_invite();
     test_team_leave_kick();
+    test_team_challenge();
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_team: %d PASS, %d FAIL\n",

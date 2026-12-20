@@ -150,6 +150,12 @@ static int process_packet(Client *client, int fd) {
         case CMD_KICK_MEMBER:
             handle_kick_member(fd, payload);
             break;
+        case CMD_CHALLENGE:
+            handle_challenge(fd, payload);
+            break;
+        case CMD_CHALLENGE_ACCEPT:
+            handle_challenge_accept(fd, payload);
+            break;
         default:
             packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
             send_packet(fd, &pkt);
