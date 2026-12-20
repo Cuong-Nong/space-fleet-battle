@@ -20,3 +20,9 @@ users.txt
 .idea/
 *.swp
 *~
+
+/build/
+/*.gcov
+/test_engine
+/test_team
+/test_session

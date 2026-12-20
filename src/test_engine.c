@@ -50,18 +50,18 @@ int main(void) {
     // Ca 3: Mua vu khi & dan duoc tai Shop
     s10->coin = 3500;
     assert(buy_item(10, ITEM_AMMO_30MM) == 0);      // -100c -> 100 vien 30mm
-    assert(buy_item(10, ITEM_LASER_CANNON) == 0);   // -1000c -> Phao Laze (Dam=80, Ammo=10)
-    assert(buy_item(10, ITEM_LASER_BATTERY) == 0);  // -100c -> 20 phat Laze
-    assert(buy_item(10, ITEM_MISSILE) == 0);        // -2000c -> Ten lua (Dam=250, Ammo=2)
+    assert(buy_item(10, ITEM_LASER_CANNON) == 0);   // -1000c -> Phao Laze (Dam=100, Ammo=0)
+    assert(buy_item(10, ITEM_LASER_BATTERY) == 0);  // -100c -> 10 phat Laze
+    assert(buy_item(10, ITEM_MISSILE) == 0);        // -2000c -> Ten lua (Dam=800, Ammo=1)
     assert(s10->coin == 300 && s10->weapon_count == 3);
     printf("[PASS] Ca 3: Mua Dan 30mm, Phao Laze, Nguon Laze, Ten lua thanh cong\n");
 
     // Ca 4: Mua giap & kiem tra gioi han 2 slot giap
     s20->coin = 5000;
-    assert(buy_item(20, ITEM_BASIC_ARMOR) == 0);    // -1000c -> +300 Armor
-    assert(buy_item(20, ITEM_HEAVY_ARMOR) == 0);    // -2000c -> +700 Armor
+    assert(buy_item(20, ITEM_BASIC_ARMOR) == 0);    // -1000c -> +500 Armor
+    assert(buy_item(20, ITEM_HEAVY_ARMOR) == 0);    // -2000c -> +1500 Armor
     assert(buy_item(20, ITEM_BASIC_ARMOR) == -5);   // Day 2 slot giap -> bi chan
-    assert(s20->armor == 1000 && s20->coin == 2000);
+    assert(s20->armor == 2000 && s20->coin == 2000);
     printf("[PASS] Ca 4: Mua Giap & chan vuot qua 2 slot giap thanh cong\n");
 
     // Ca 5: Nap cau hoi & Test Race Condition mo ruong da luong
@@ -85,22 +85,20 @@ int main(void) {
     printf("[PASS] Ca 5: Mo ruong & Chong Race Condition thanh cong (+500 Coin cho nguoi nhanh nhat)\n");
 
     // Ca 6: Tan cong tru Giap truoc -> Tru Mau sau & Sua tau
-    // s10 ban 4 qua Ten lua (4 * 250 = 1000 DMG) -> vo sach 1000 Armor cua s20
-    for (int i = 0; i < 4; i++) {
-        if (s10->weapons[2].ammo == 0) {
-            s10->coin = 2000;
-            buy_item(10, ITEM_MISSILE);
-        }
-        assert(handle_attack(10, 20, 3, broadcast, sizeof(broadcast)) == 250);
+    assert(handle_attack(10, 20, 3, broadcast, sizeof(broadcast)) == 800);
+    assert(s20->armors[0].armor_points == 0 && s20->armors[1].armor_points == 1200);
+    assert(s20->armor == 1200 && s20->hp == 1000);
+    for (int i = 0; i < 2; ++i) {
+        s10->coin = 2000;
+        assert(buy_item(10, ITEM_MISSILE) == 0);
+        assert(handle_attack(10, 20, 3, broadcast, sizeof(broadcast)) == 800);
     }
-    assert(s20->armor == 0 && s20->hp == 1000);
-    // Ban them 1 phat Phao Laze (Dam=80) -> tru thang vao HP con 920
-    assert(handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 80);
-    assert(s20->hp == 920);
-    // s20 sua chua 80 HP (ton 80 Coin)
+    assert(s20->armor == 0 && s20->hp == 600);
+    assert(handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 100);
+    assert(s20->hp == 500);
     int coin_pre_repair = s20->coin;
-    assert(repair_ship(20, 80) == 80);
-    assert(s20->hp == 1000 && s20->coin == coin_pre_repair - 80);
+    assert(repair_ship(20, 500) == 500);
+    assert(s20->hp == 1000 && s20->coin == coin_pre_repair - 500);
     printf("[PASS] Ca 6: Ban tru Armor -> HP & Sua tau (1 Coin = 1 HP) chinh xac\n");
 
     // Ca 7: Chan ban dong doi & Bao loi het dan
