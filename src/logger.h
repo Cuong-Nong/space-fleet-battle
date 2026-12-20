@@ -15,7 +15,7 @@ static inline void _engine_log(const char *level, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
-    va_end(args);
+    va_end(args);   
 
     printf("[%s] [%s] %s\n", time_buf, level, msg_buf);
 
