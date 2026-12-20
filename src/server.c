@@ -2,10 +2,16 @@
 #include "auth.h"
 #include "session.h"
 #include "team.h"
+#include "game_logic.h"
+#include "chest.h"
+#include "shop.h"
+#include "combat.h"
+#include "logger.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdint.h>
@@ -14,6 +20,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define WIRE_HEADER_SIZE (sizeof(uint32_t) * 2)
@@ -77,6 +84,402 @@ static int queue_response(Client *client, int command_type, const char *payload)
     client->output_len = WIRE_HEADER_SIZE + payload_len;
     client->output_sent = 0;
     return 0;
+}
+
+/*
+ * [ngoài bài giảng] Dùng strtol() để đổi chuỗi sang số nguyên có kiểm tra tràn số
+ * và ký tự thừa ở cuối; bài giảng không trình bày strtol/atoi.
+ */
+static int parse_int_strict(const char *str, int *out) {
+    char *end = NULL;
+    long val;
+
+    if (str == NULL || *str == '\0' || out == NULL) {
+        return 0;
+    }
+    if (*str == ' ' || *str == '\t' || *str == '\r' || *str == '\n') {
+        return 0;
+    }
+
+    errno = 0;
+    val = strtol(str, &end, 10);
+    if (errno != 0 || end == str || *end != '\0' ||
+        val < INT_MIN || val > INT_MAX) {
+        return 0;
+    }
+
+    *out = (int)val;
+    return 1;
+}
+
+/*
+ * Gửi phản hồi cho 1 client theo dạng "<rc> <text>" hoặc "<rc> <text>|<extra>".
+ * Theo bài giảng mục 4.3: phản hồi lệnh bằng mã 3 chữ số kèm mô tả (100 OK, 2xx lỗi).
+ * Theo bài giảng mục 2.3: kiểm tra giá trị trả về của send() (qua send_packet dùng MSG_NOSIGNAL).
+ */
+static void reply_to(int fd, int cmd, int rc, const char *text, const char *extra) {
+    char msg[MAX_LEN + 1];
+    Packet pkt;
+
+    if (extra != NULL && extra[0] != '\0') {
+        snprintf(msg, sizeof(msg), "%d %s|%s", rc, text, extra);
+    } else {
+        snprintf(msg, sizeof(msg), "%d %s", rc, text);
+    }
+
+    packet_set(&pkt, cmd, msg);
+    if (send_packet(fd, &pkt) < 0) {
+        LOG_WARN("Gui goi tin (cmd=%d, rc=%d) den fd=%d that bai", cmd, rc, fd);
+    }
+}
+
+/*
+ * Gửi thông điệp đến mọi người chơi còn kết nối trong cùng trận đấu.
+ * Theo bài giảng mục 4.3: server chủ động gửi thông báo sự kiện đến các client.
+ * Theo bài giảng mục 2.3: kiểm tra giá trị trả về của send() (qua send_packet).
+ */
+static void send_to_match(const Match *m, int cmd, const char *payload) {
+    Packet pkt;
+
+    if (m == NULL) {
+        return;
+    }
+
+    packet_set(&pkt, cmd, payload);
+    for (int i = 0; i < m->ship_count; i++) {
+        int fd = m->ships[i].owner_fd;
+        if (fd >= 0 && fd < FD_SETSIZE && clients[fd].active) {
+            if (send_packet(fd, &pkt) < 0) {
+                LOG_WARN("Gui thong diep (cmd=%d) trong Match #%d den fd=%d that bai",
+                         cmd, m->match_id, fd);
+            }
+        }
+    }
+}
+
+/* Kiểm tra kết thúc trận, thông báo đội thắng và giải phóng trạng thái phiên/đội/trận */
+static void finish_match_if_over(int match_id) {
+    int winner = check_game_over(match_id);
+    if (winner <= 0) {
+        return;
+    }
+
+    if (team_finish_match(match_id, winner) == 0) {
+        LOG_INFO("Match #%d ket thuc: team %d gianh chien thang", match_id, winner);
+    }
+}
+
+/* Xử lý CMD_ATTACK: payload dạng "target_username|weapon_code" */
+static void on_attack(int fd, const char *payload) {
+    const char *sep = strchr(payload, '|');
+    if (sep == NULL) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_ATTACK -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    size_t name_len = (size_t)(sep - payload);
+    int weapon_code = 0;
+    if (name_len == 0 || name_len >= USERNAME_SESSION_MAX ||
+        !parse_int_strict(sep + 1, &weapon_code) ||
+        weapon_code < 1 || weapon_code > 3) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_ATTACK -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    char target_name[USERNAME_SESSION_MAX];
+    memcpy(target_name, payload, name_len);
+    target_name[name_len] = '\0';
+
+    Match *m = find_match_by_fd(fd, NULL);
+    if (m == NULL) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+        LOG_INFO("fd=%d CMD_ATTACK -> 207 (khong trong tran)", fd);
+        return;
+    }
+    int match_id = m->match_id;
+
+    int target_fd = session_find_by_username(target_name);
+    if (target_fd < 0) {
+        reply_to(fd, CMD_ERROR, RC_NOT_FOUND, "NOT FOUND", NULL);
+        LOG_INFO("fd=%d CMD_ATTACK target=%s -> 205 (khong tim thay)", fd, target_name);
+        return;
+    }
+
+    char buf[MAX_LEN + 1];
+    buf[0] = '\0';
+    int res = handle_attack(fd, target_fd, weapon_code, buf, sizeof(buf));
+    if (res > 0) {
+        char dam_str[32];
+        snprintf(dam_str, sizeof(dam_str), "%d", res);
+        reply_to(fd, CMD_OK, RC_OK, "OK ATTACK", dam_str);
+        send_to_match(m, CMD_NOTIFY, buf);
+        LOG_INFO("fd=%d CMD_ATTACK target=%s weapon=%d -> 100 (dam=%d)",
+                 fd, target_name, weapon_code, res);
+        finish_match_if_over(match_id);
+        return;
+    }
+
+    switch (res) {
+        case -2:
+            reply_to(fd, CMD_ERROR, RC_DENIED, "DENIED", NULL);
+            break;
+        case -4:
+            reply_to(fd, CMD_ERROR, RC_NOT_FOUND, "NOT FOUND", NULL);
+            break;
+        case -5:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "OUT OF AMMO");
+            break;
+        case -1:
+        case -3:
+        case -6:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+            break;
+        default:
+            reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+            break;
+    }
+    LOG_INFO("fd=%d CMD_ATTACK target=%s weapon=%d -> err=%d",
+             fd, target_name, weapon_code, res);
+}
+
+/* Xử lý CMD_BUY_ITEM: payload là mã vật phẩm 1..6 */
+static void on_buy_item(int fd, const char *payload) {
+    int item_code = 0;
+    if (!parse_int_strict(payload, &item_code) || item_code < 1 || item_code > 6) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_BUY_ITEM -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    int res = buy_item(fd, item_code);
+    switch (res) {
+        case 0:
+            reply_to(fd, CMD_OK, RC_OK, "OK BOUGHT", NULL);
+            break;
+        case -1:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+            break;
+        case -2:
+            reply_to(fd, CMD_ERROR, RC_NOT_ENOUGH_COIN, "NOT ENOUGH COIN", NULL);
+            break;
+        case -3:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "NO WEAPON");
+            break;
+        case -4:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "SLOT FULL");
+            break;
+        case -5:
+            reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE",
+                     "ARMOR NOT APPLICABLE");
+            break;
+        case -6:
+            reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+            break;
+        default:
+            reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+            break;
+    }
+    LOG_INFO("fd=%d CMD_BUY_ITEM item=%d -> res=%d", fd, item_code, res);
+}
+
+/* Xử lý CMD_REPAIR: payload là số HP cần sửa (> 0) */
+static void on_repair(int fd, const char *payload) {
+    int hp = 0;
+    if (!parse_int_strict(payload, &hp) || hp <= 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_REPAIR -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    int res = repair_ship(fd, hp);
+    if (res > 0) {
+        char hp_str[32];
+        snprintf(hp_str, sizeof(hp_str), "%d", res);
+        reply_to(fd, CMD_OK, RC_OK, "OK REPAIRED", hp_str);
+    } else if (res == 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "HP FULL");
+    } else if (res == -1) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+    } else if (res == -2) {
+        reply_to(fd, CMD_ERROR, RC_NOT_ENOUGH_COIN, "NOT ENOUGH COIN", NULL);
+    } else {
+        reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+    }
+    LOG_INFO("fd=%d CMD_REPAIR hp=%d -> res=%d", fd, hp, res);
+}
+
+/* Xử lý CMD_CHEST_ANSWER: payload dạng "chest_id|đáp án" (đáp án có thể chứa khoảng trắng) */
+static void on_chest_answer(int fd, const char *payload) {
+    const char *sep = strchr(payload, '|');
+    if (sep == NULL) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    size_t id_len = (size_t)(sep - payload);
+    const char *answer = sep + 1;
+    char id_buf[32];
+    int chest_id = 0;
+
+    if (id_len == 0 || id_len >= sizeof(id_buf) || answer[0] == '\0') {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+    memcpy(id_buf, payload, id_len);
+    id_buf[id_len] = '\0';
+    if (!parse_int_strict(id_buf, &chest_id) || chest_id <= 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    Match *m = find_match_by_fd(fd, NULL);
+    if (m == NULL) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER chest=%d -> 207 (khong trong tran)", fd, chest_id);
+        return;
+    }
+
+    Chest *c = get_match_chest(m->match_id);
+    if (c == NULL || (!c->is_active && c->id == 0)) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "CHEST CLOSED");
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER chest=%d -> 207 (CHEST CLOSED)", fd, chest_id);
+        return;
+    }
+    if (c->id != chest_id) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "STALE CHEST");
+        LOG_INFO("fd=%d CMD_CHEST_ANSWER chest=%d (cur=%d) -> 207 (STALE CHEST)",
+                 fd, chest_id, c->id);
+        return;
+    }
+
+    char buf[MAX_LEN + 1];
+    buf[0] = '\0';
+    int res = handle_chest_answer(fd, answer, buf, sizeof(buf));
+    if (res > 0) {
+        char reward_str[32];
+        snprintf(reward_str, sizeof(reward_str), "%d", res);
+        reply_to(fd, CMD_OK, RC_OK, "OK CHEST OPENED", reward_str);
+        send_to_match(m, CMD_NOTIFY, buf);
+    } else if (res == 0) {
+        reply_to(fd, CMD_ERROR, RC_DENIED, "DENIED", "WRONG ANSWER");
+    } else if (res == -2) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "CHEST CLOSED");
+    } else if (res == -1) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", NULL);
+    } else {
+        reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+    }
+    LOG_INFO("fd=%d CMD_CHEST_ANSWER chest=%d -> res=%d", fd, chest_id, res);
+}
+
+/* Xử lý CMD_START_GAME: báo trạng thái vào trận (hoặc ép tạo trận khi bật DEBUG_FORCE_MATCH) */
+static void on_start_game(int fd, const char *payload) {
+#ifdef DEBUG_FORCE_MATCH
+    /*
+     * [ngoài bài giảng] Biên dịch có điều kiện (#ifdef / cờ -DDEBUG_FORCE_MATCH) là kỹ thuật
+     * tiền xử lý C dùng để mở đường tắt tạo trận kiểm thử khi luồng thách đấu chưa xong;
+     * mặc định tắt khi biên dịch thông thường.
+     */
+    int other_team_id = 0;
+    if (!parse_int_strict(payload, &other_team_id) || other_team_id <= 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    int my_slot = team_find_by_leader_fd(fd);
+    if (my_slot < 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "NOT TEAM LEADER");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 207 (NOT TEAM LEADER)", fd);
+        return;
+    }
+
+    int other_slot = team_find_by_id(other_team_id);
+    if (other_slot < 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "OTHER TEAM NOT FOUND");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (OTHER TEAM NOT FOUND)",
+                 fd, other_team_id);
+        return;
+    }
+
+    if (other_slot == my_slot) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "SAME TEAM");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (SAME TEAM)",
+                 fd, other_team_id);
+        return;
+    }
+
+    if (teams[my_slot].is_in_match || teams[other_slot].is_in_match) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "TEAM IN MATCH");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (TEAM IN MATCH)",
+                 fd, other_team_id);
+        return;
+    }
+
+    int c1 = teams[my_slot].member_count;
+    int c2 = teams[other_slot].member_count;
+    if (c1 < 1 || c1 > TEAM_MAX_MEMBERS || c2 < 1 || c2 > TEAM_MAX_MEMBERS) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "EMPTY TEAM");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (EMPTY TEAM)",
+                 fd, other_team_id);
+        return;
+    }
+
+    int fds1[TEAM_MAX_MEMBERS];
+    int fds2[TEAM_MAX_MEMBERS];
+    for (int i = 0; i < c1; i++) {
+        fds1[i] = teams[my_slot].member_fds[i];
+    }
+    for (int i = 0; i < c2; i++) {
+        fds2[i] = teams[other_slot].member_fds[i];
+    }
+
+    int team1_id = teams[my_slot].team_id;
+    int team2_id = teams[other_slot].team_id;
+    Match *m = create_match(team1_id, fds1, c1, team2_id, fds2, c2);
+    if (m == NULL) {
+        reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) team1=%d team2=%d -> 999 (create_match NULL)",
+                 fd, team1_id, team2_id);
+        return;
+    }
+
+    teams[my_slot].is_in_match = 1;
+    teams[my_slot].match_id = m->match_id;
+    teams[other_slot].is_in_match = 1;
+    teams[other_slot].match_id = m->match_id;
+    for (int i = 0; i < c1; i++) {
+        if (fds1[i] >= 0 && fds1[i] < MAX_CLIENTS) {
+            sessions[fds1[i]].is_in_game = 1;
+        }
+    }
+    for (int i = 0; i < c2; i++) {
+        if (fds2[i] >= 0 && fds2[i] < MAX_CLIENTS) {
+            sessions[fds2[i]].is_in_game = 1;
+        }
+    }
+
+    send_to_match(m, CMD_NOTIFY, "Tran dau bat dau (DEBUG)");
+    reply_to(fd, CMD_OK, RC_OK, "OK MATCH STARTED", NULL);
+    LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 100 (Match #%d: team %d vs team %d)",
+             fd, m->match_id, team1_id, team2_id);
+#else
+    (void)payload;
+
+    if (find_match_by_fd(fd, NULL) != NULL) {
+        reply_to(fd, CMD_OK, RC_OK, "OK ALREADY IN MATCH", NULL);
+        LOG_INFO("fd=%d CMD_START_GAME -> 100 (ALREADY IN MATCH)", fd);
+    } else {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE",
+                 "MATCH STARTS WHEN CHALLENGE IS ACCEPTED");
+        LOG_INFO("fd=%d CMD_START_GAME -> 207 (chua trong tran)", fd);
+    }
+#endif
 }
 
 static int process_packet(Client *client, int fd) {
@@ -155,6 +558,21 @@ static int process_packet(Client *client, int fd) {
             break;
         case CMD_CHALLENGE_ACCEPT:
             handle_challenge_accept(fd, payload);
+            break;
+        case CMD_START_GAME:
+            on_start_game(fd, payload);
+            break;
+        case CMD_CHEST_ANSWER:
+            on_chest_answer(fd, payload);
+            break;
+        case CMD_BUY_ITEM:
+            on_buy_item(fd, payload);
+            break;
+        case CMD_REPAIR:
+            on_repair(fd, payload);
+            break;
+        case CMD_ATTACK:
+            on_attack(fd, payload);
             break;
         default:
             packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
@@ -409,6 +827,22 @@ int main(int argc, char **argv) {
 
     session_init_all();
     team_init_all();
+
+    // [ngoài bài giảng] Dùng srand((unsigned)time(NULL)) tạo hạt giống ngẫu nhiên cho rương kho báu; bài giảng không có srand/rand và time()
+    srand((unsigned)time(NULL));
+    int loaded_questions = load_questions("data/questions.txt");
+    if (loaded_questions <= 0) {
+        LOG_WARN("Khong nap duoc cau hoi kho bau tu data/questions.txt (ket qua=%d), server van chay",
+                 loaded_questions);
+    } else {
+        LOG_INFO("Server da nap %d cau hoi kho bau tu data/questions.txt", loaded_questions);
+    }
+
+#ifdef DEBUG_FORCE_MATCH
+    /* [ngoài bài giảng] Biên dịch có điều kiện (#ifdef / -D) cảnh báo khi bật chế độ ép tạo trận kiểm thử */
+    LOG_WARN("DEBUG_FORCE_MATCH dang bat, khong dung khi nop bai");
+#endif
+
     printf("Server listening on port %s\n", argv[1]);
     fflush(stdout);
     run_server(listener);
