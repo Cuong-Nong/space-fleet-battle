@@ -95,17 +95,66 @@ int session_find_by_username(const char *name) {
     return -1;
 }
 
+SessionState session_get_state(int fd) {
+    if (!session_is_logged_in(fd)) {
+        return STATE_CONNECTED;
+    }
+    if (sessions[fd].is_in_game) {
+        return STATE_IN_MATCH;
+    }
+    return (sessions[fd].team_id != -1) ? STATE_IN_TEAM : STATE_LOBBY;
+}
+
+/*
+ * Bảng phân quyền: trả 1 nếu lệnh được phép ở trạng thái state, ngược lại trả 0.
+ * Cần giữ khớp với hàm visible() trong client.c (menu lệnh theo ngữ cảnh).
+ */
+static int is_command_allowed(SessionState state, int command_type) {
+    switch (command_type) {
+        case CMD_REGISTER:
+        case CMD_LOGIN:
+            return state == STATE_CONNECTED;
+
+        case CMD_LOGOUT:
+        case CMD_LIST_TEAMS:
+        case CMD_LIST_MEMBERS:
+            return state == STATE_LOBBY || state == STATE_IN_TEAM;
+
+        case CMD_CREATE_TEAM:
+        case CMD_JOIN_REQUEST:
+        case CMD_INVITE_ACCEPT:
+            return state == STATE_LOBBY;
+
+        /* Quyền đội trưởng do từng handler trong team.c kiểm tra tiếp (203 DENIED) */
+        case CMD_DELETE_TEAM:
+        case CMD_JOIN_APPROVE:
+        case CMD_INVITE:
+        case CMD_LEAVE_TEAM:
+        case CMD_KICK_MEMBER:
+        case CMD_CHALLENGE:
+        case CMD_CHALLENGE_ACCEPT:
+        case CMD_START_GAME:
+            return state == STATE_IN_TEAM;
+
+        case CMD_CHEST_ANSWER:
+        case CMD_BUY_ITEM:
+        case CMD_ATTACK:
+        case CMD_REPAIR:
+            return state == STATE_IN_MATCH;
+
+        /* Các gói chỉ đi từ server xuống client và mã lệnh lạ */
+        default:
+            return 0;
+    }
+}
+
 int check_auth(int fd, int command_type) {
     if (!session_is_valid_fd(fd)) {
         return 0;
     }
 
-    /* Cho phep CMD_REGISTER va CMD_LOGIN khi chua dang nhap */
-    if (command_type == CMD_REGISTER || command_type == CMD_LOGIN) {
-        return 1;
-    }
-
-    if (session_is_logged_in(fd)) {
+    SessionState state = session_get_state(fd);
+    if (is_command_allowed(state, command_type)) {
         return 1;
     }
 
@@ -116,8 +165,11 @@ int check_auth(int fd, int command_type) {
      * để dọn dẹp tài nguyên đúng chỗ; server.c quyết định có đóng hay chỉ từ chối lệnh.
      */
     Packet err_pkt;
-    packet_set(&err_pkt, CMD_ERROR, "204 NOT LOGGED IN");
+    packet_set(&err_pkt, CMD_ERROR, state == STATE_CONNECTED
+                   ? "204 NOT LOGGED IN"
+                   : "207 INVALID STATE");
     send_packet(fd, &err_pkt);
-    LOG_WARN("Unauthorized command %d from fd %d", command_type, fd);
+    LOG_WARN("Rejected command %d from fd %d (state=%d)",
+             command_type, fd, (int)state);
     return 0;
 }

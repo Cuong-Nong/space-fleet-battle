@@ -31,6 +31,17 @@ typedef struct {
  */
 extern Session sessions[MAX_CLIENTS];
 
+/*
+ * Máy trạng thái của một phiên: CONNECTED -> LOBBY -> IN_TEAM -> IN_MATCH.
+ * Trạng thái được suy ra từ các trường của Session (không lưu riêng) để không bao giờ lệch nhau.
+ */
+typedef enum {
+    STATE_CONNECTED = 0,    /* Đã kết nối, chưa đăng nhập */
+    STATE_LOBBY,            /* Đã đăng nhập, chưa có đội */
+    STATE_IN_TEAM,          /* Đang ở trong một đội */
+    STATE_IN_MATCH          /* Đang trong trận đấu (is_in_game == 1) */
+} SessionState;
+
 /* Đặt mọi ô trong mảng sessions về trạng thái trống */
 void session_init_all(void);
 
@@ -52,9 +63,14 @@ int session_find_by_user_id(int user_id);
 /* Trả fd đang đăng nhập với username tương ứng, -1 nếu không tìm thấy */
 int session_find_by_username(const char *name);
 
+/* Trả trạng thái hiện tại của fd; fd không hợp lệ được coi là STATE_CONNECTED */
+SessionState session_get_state(int fd);
+
 /*
  * Middleware kiểm tra quyền trước khi server xử lý mỗi gói tin.
- * Trả 1 nếu được phép xử lý, 0 nếu từ chối (tự gửi CMD_ERROR 204 nếu chưa đăng nhập).
+ * Trả 1 nếu được phép xử lý, 0 nếu từ chối. Khi từ chối, hàm tự gửi CMD_ERROR:
+ * - "204 NOT LOGGED IN": chưa đăng nhập mà gọi lệnh cần đăng nhập.
+ * - "207 INVALID STATE": đã đăng nhập nhưng lệnh không hợp với trạng thái hiện tại.
  */
 int check_auth(int fd, int command_type);
 
