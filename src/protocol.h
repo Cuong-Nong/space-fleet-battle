@@ -47,9 +47,8 @@ typedef enum {
     CMD_BUY_ITEM,           /* C->S: "item_code" (1: thùng đạn pháo 30mm, 2: pháo laze, 3: bộ nguồn laze, 4: tên lửa, 5: giáp cơ bản, 6: giáp tăng cường) */
     CMD_ATTACK,             /* C->S: "target_username|weapon_code" (1: pháo 30mm, 2: laze, 3: tên lửa) */
     CMD_REPAIR,             /* C->S: "hp_amount" */
-    CMD_STATE_UPDATE,       /* S->C: "username|hp|armor|coin" (legacy)
-                               or "username|hp|armor1|coin|armor2|weapons:ammo,...|enemy,..."
-                               for a per-recipient snapshot. */
+    CMD_STATE_UPDATE,       /* S->C: "username|hp|armor|coin|team_id|is_dead|ammo30|laser_shots|missiles|armor1|armor2"
+                               (mỗi tàu một gói; 4 trường đầu giữ nguyên ý nghĩa cũ username|hp|armor|coin) */
     CMD_GAME_OVER,          /* S->C: "winning_team_id" */
 
     /* Thông báo & phản hồi */
