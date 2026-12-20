@@ -12,21 +12,26 @@
 
 /* Tạo socket lắng nghe trên 127.0.0.1, cổng 0 để OS tự cấp cổng rảnh */
 static int create_listener(int *out_port) {
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    // Theo bài giảng mục 2.3: tạo TCP socket bằng socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_fd < 0) {
         perror("socket");
         return -1;
     }
 
+    // [ngoài bài giảng] Dùng setsockopt(SO_REUSEADDR) để tránh lỗi cổng bận khi chạy test liên tiếp
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
+    // Theo bài giảng mục 2.2: khởi tạo struct sockaddr_in cho IPv4 loopback 127.0.0.1 bằng inet_addr()
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0; /* Port 0: hệ điều hành tự chọn cổng trống */
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    // [ngoài bài giảng] Đặt sin_port = 0 để HĐH tự cấp cổng rảnh thay vì cổng cố định (như 9000 ở mục 2.3)
+    addr.sin_port = 0;
 
+    // Theo bài giảng mục 2.3: gắn địa chỉ bằng bind() và chuyển sang trạng thái chờ bằng listen()
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
         close(listen_fd);
@@ -39,6 +44,7 @@ static int create_listener(int *out_port) {
         return -1;
     }
 
+    // [ngoài bài giảng] Dùng getsockname() và ntohs() lấy cổng thực tế HĐH đã cấp cho bộ test tự động
     socklen_t addr_len = sizeof(addr);
     if (getsockname(listen_fd, (struct sockaddr *)&addr, &addr_len) < 0) {
         perror("getsockname");
@@ -52,16 +58,18 @@ static int create_listener(int *out_port) {
 
 /* Kết nối socket tới cổng loopback chỉ định */
 static int connect_to_port(int port) {
-    int client_fd = socket(AF_INET, SOCK_STREAM, 0);
+    // Theo bài giảng mục 2.3: tạo TCP client socket với IPPROTO_TCP
+    int client_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (client_fd < 0) {
         perror("socket client");
         return -1;
     }
 
+    // Theo bài giảng mục 2.2 & 2.3: điền địa chỉ loopback 127.0.0.1, cổng htons(port) và gọi connect()
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     addr.sin_port = htons(port);
 
     if (connect(client_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -100,9 +108,11 @@ static int test_case1(void) {
     int listen_fd = create_listener(&port);
     if (listen_fd < 0) return 0;
 
+    // Theo bài giảng mục 3.4: tạo luồng gửi bằng pthread_create() và đợi kết thúc bằng pthread_join()
     pthread_t tid;
     pthread_create(&tid, NULL, sender_case1, &port);
 
+    // Theo bài giảng mục 2.3: chấp nhận kết nối bằng accept()
     int recv_fd = accept(listen_fd, NULL, NULL);
     close(listen_fd);
     if (recv_fd < 0) {
@@ -154,7 +164,8 @@ static void *sender_case2(void *arg) {
         size_t chunk = (total_bytes - sent >= 3) ? (sent % 3 + 1) : (total_bytes - sent);
         send(fd, buffer + sent, chunk, 0);
         sent += chunk;
-        usleep(2000); /* Chờ 2ms để bên nhận gặp trường hợp gói bị tách */
+        // [ngoài bài giảng] Dùng usleep() tạo trễ nhỏ để buộc TCP tách gói khi kiểm thử (bài tập 2.1)
+        usleep(2000);
     }
 
     close(fd);
