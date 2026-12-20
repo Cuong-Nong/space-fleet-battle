@@ -377,8 +377,98 @@ static void on_chest_answer(int fd, const char *payload) {
     LOG_INFO("fd=%d CMD_CHEST_ANSWER chest=%d -> res=%d", fd, chest_id, res);
 }
 
-/* Xử lý CMD_START_GAME: báo trạng thái vào trận cho client */
+/* Xử lý CMD_START_GAME: báo trạng thái vào trận (hoặc ép tạo trận khi bật DEBUG_FORCE_MATCH) */
 static void on_start_game(int fd, const char *payload) {
+#ifdef DEBUG_FORCE_MATCH
+    /*
+     * [ngoài bài giảng] Biên dịch có điều kiện (#ifdef / cờ -DDEBUG_FORCE_MATCH) là kỹ thuật
+     * tiền xử lý C dùng để mở đường tắt tạo trận kiểm thử khi luồng thách đấu chưa xong;
+     * mặc định tắt khi biên dịch thông thường.
+     */
+    int other_team_id = 0;
+    if (!parse_int_strict(payload, &other_team_id) || other_team_id <= 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 200 (INVALID FORMAT)", fd);
+        return;
+    }
+
+    int my_slot = team_find_by_leader_fd(fd);
+    if (my_slot < 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "NOT TEAM LEADER");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 207 (NOT TEAM LEADER)", fd);
+        return;
+    }
+
+    int other_slot = team_find_by_id(other_team_id);
+    if (other_slot < 0) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "OTHER TEAM NOT FOUND");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (OTHER TEAM NOT FOUND)",
+                 fd, other_team_id);
+        return;
+    }
+
+    if (other_slot == my_slot) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "SAME TEAM");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (SAME TEAM)",
+                 fd, other_team_id);
+        return;
+    }
+
+    if (teams[my_slot].is_in_match || teams[other_slot].is_in_match) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "TEAM IN MATCH");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (TEAM IN MATCH)",
+                 fd, other_team_id);
+        return;
+    }
+
+    int c1 = teams[my_slot].member_count;
+    int c2 = teams[other_slot].member_count;
+    if (c1 < 1 || c1 > TEAM_MAX_MEMBERS || c2 < 1 || c2 > TEAM_MAX_MEMBERS) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_STATE, "INVALID STATE", "EMPTY TEAM");
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) target_team=%d -> 207 (EMPTY TEAM)",
+                 fd, other_team_id);
+        return;
+    }
+
+    int fds1[TEAM_MAX_MEMBERS];
+    int fds2[TEAM_MAX_MEMBERS];
+    for (int i = 0; i < c1; i++) {
+        fds1[i] = teams[my_slot].member_fds[i];
+    }
+    for (int i = 0; i < c2; i++) {
+        fds2[i] = teams[other_slot].member_fds[i];
+    }
+
+    int team1_id = teams[my_slot].team_id;
+    int team2_id = teams[other_slot].team_id;
+    Match *m = create_match(team1_id, fds1, c1, team2_id, fds2, c2);
+    if (m == NULL) {
+        reply_to(fd, CMD_ERROR, RC_UNKNOWN_ERROR, "UNKNOWN ERROR", NULL);
+        LOG_INFO("fd=%d CMD_START_GAME (DEBUG) team1=%d team2=%d -> 999 (create_match NULL)",
+                 fd, team1_id, team2_id);
+        return;
+    }
+
+    teams[my_slot].is_in_match = 1;
+    teams[my_slot].match_id = m->match_id;
+    teams[other_slot].is_in_match = 1;
+    teams[other_slot].match_id = m->match_id;
+    for (int i = 0; i < c1; i++) {
+        if (fds1[i] >= 0 && fds1[i] < MAX_CLIENTS) {
+            sessions[fds1[i]].is_in_game = 1;
+        }
+    }
+    for (int i = 0; i < c2; i++) {
+        if (fds2[i] >= 0 && fds2[i] < MAX_CLIENTS) {
+            sessions[fds2[i]].is_in_game = 1;
+        }
+    }
+
+    send_to_match(m, CMD_NOTIFY, "Tran dau bat dau (DEBUG)");
+    reply_to(fd, CMD_OK, RC_OK, "OK MATCH STARTED", NULL);
+    LOG_INFO("fd=%d CMD_START_GAME (DEBUG) -> 100 (Match #%d: team %d vs team %d)",
+             fd, m->match_id, team1_id, team2_id);
+#else
     (void)payload;
 
     if (find_match_by_fd(fd, NULL) != NULL) {
@@ -389,6 +479,7 @@ static void on_start_game(int fd, const char *payload) {
                  "MATCH STARTS WHEN CHALLENGE IS ACCEPTED");
         LOG_INFO("fd=%d CMD_START_GAME -> 207 (chua trong tran)", fd);
     }
+#endif
 }
 
 static int process_packet(Client *client, int fd) {
@@ -746,6 +837,11 @@ int main(int argc, char **argv) {
     } else {
         LOG_INFO("Server da nap %d cau hoi kho bau tu data/questions.txt", loaded_questions);
     }
+
+#ifdef DEBUG_FORCE_MATCH
+    /* [ngoài bài giảng] Biên dịch có điều kiện (#ifdef / -D) cảnh báo khi bật chế độ ép tạo trận kiểm thử */
+    LOG_WARN("DEBUG_FORCE_MATCH dang bat, khong dung khi nop bai");
+#endif
 
     printf("Server listening on port %s\n", argv[1]);
     fflush(stdout);
