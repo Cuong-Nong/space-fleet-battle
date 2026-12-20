@@ -79,13 +79,13 @@ int main(void) {
     fails_before = fail_count;
     s10->coin = 3500;
     check("Ca 3: buy_item(10, ITEM_AMMO_30MM) == 0",
-          buy_item(10, ITEM_AMMO_30MM) == 0);      // -100c -> 100 vien 30mm
+          buy_item(10, ITEM_AMMO_30MM) == 0);      // Theo de: 100c/thung 50 vien -> 100 vien 30mm
     check("Ca 3: buy_item(10, ITEM_LASER_CANNON) == 0",
-          buy_item(10, ITEM_LASER_CANNON) == 0);   // -1000c -> Phao Laze (Dam=80, Ammo=10)
+          buy_item(10, ITEM_LASER_CANNON) == 0);   // Theo de: Phao Laze 1000c, Dam=100 (chua co nguon)
     check("Ca 3: buy_item(10, ITEM_LASER_BATTERY) == 0",
-          buy_item(10, ITEM_LASER_BATTERY) == 0);  // -100c -> 20 phat Laze
+          buy_item(10, ITEM_LASER_BATTERY) == 0);  // Theo de: Bo nguon Laze 100c cho 10 lan ban
     check("Ca 3: buy_item(10, ITEM_MISSILE) == 0",
-          buy_item(10, ITEM_MISSILE) == 0);        // -2000c -> Ten lua (Dam=250, Ammo=2)
+          buy_item(10, ITEM_MISSILE) == 0);        // Theo de: Ten lua 2000c, Dam=800 (1 qua)
     check("Ca 3: s10->coin == 300 && s10->weapon_count == 3",
           s10->coin == 300 && s10->weapon_count == 3);
     printf("[%s] Ca 3: Mua Dan 30mm, Phao Laze, Nguon Laze, Ten lua thanh cong\n",
@@ -95,13 +95,14 @@ int main(void) {
     fails_before = fail_count;
     s20->coin = 5000;
     check("Ca 4: buy_item(20, ITEM_BASIC_ARMOR) == 0",
-          buy_item(20, ITEM_BASIC_ARMOR) == 0);    // -1000c -> +300 Armor
+          buy_item(20, ITEM_BASIC_ARMOR) == 0);    // Theo de: Giap co ban 1000c, Armor 500
     check("Ca 4: buy_item(20, ITEM_HEAVY_ARMOR) == 0",
-          buy_item(20, ITEM_HEAVY_ARMOR) == 0);    // -2000c -> +700 Armor
+          buy_item(20, ITEM_HEAVY_ARMOR) == 0);    // Theo de: Giap tang cuong 2000c, Armor 1500
     check("Ca 4: buy_item(20, ITEM_BASIC_ARMOR) == -5",
-          buy_item(20, ITEM_BASIC_ARMOR) == -5);   // Day 2 slot giap -> bi chan
-    check("Ca 4: s20->armor == 1000 && s20->coin == 2000",
-          s20->armor == 1000 && s20->coin == 2000);
+          buy_item(20, ITEM_BASIC_ARMOR) == -5);   // Day 2 slot giap (500 & 1500), giap co ban 500 khong thay the duoc
+    // Theo de: tong 2 lop giap = 500 + 1500 = 2000 Armor; con lai 5000 - 1000 - 2000 = 2000 Coin
+    check("Ca 4: s20->armor == 2000 && s20->coin == 2000",
+          s20->armor == 2000 && s20->coin == 2000);
     printf("[%s] Ca 4: Mua Giap & chan vuot qua 2 slot giap thanh cong\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
@@ -137,29 +138,36 @@ int main(void) {
            fail_count == fails_before ? "PASS" : "FAIL");
 
     // Ca 6: Tan cong tru Giap truoc -> Tru Mau sau & Sua tau
-    // s10 ban 4 qua Ten lua (4 * 250 = 1000 DMG) -> vo sach 1000 Armor cua s20
+    // Theo de: Ten lua Dam=800, Phao Laze Dam=100; s20 dang co 2000 Armor (500 + 1500) va 1000 HP.
+    // Ban 2 qua Ten lua (2 * 800 = 1600 DMG) + 4 phat Phao Laze (4 * 100 = 400 DMG) -> vo sach 2000 Armor, HP van 1000.
     fails_before = fail_count;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
         if (s10->weapons[2].ammo == 0) {
             s10->coin = 2000;
             buy_item(10, ITEM_MISSILE);
         }
         char label[96];
         snprintf(label, sizeof(label),
-                 "Ca 6: handle_attack(10, 20, 3) lan %d == 250", i + 1);
-        check(label, handle_attack(10, 20, 3, broadcast, sizeof(broadcast)) == 250);
+                 "Ca 6: handle_attack(10, 20, 3) lan %d == 800 (Ten lua)", i + 1);
+        check(label, handle_attack(10, 20, 3, broadcast, sizeof(broadcast)) == 800);
+    }
+    for (int i = 0; i < 4; i++) {
+        char label[96];
+        snprintf(label, sizeof(label),
+                 "Ca 6: handle_attack(10, 20, 2) pha giap lan %d == 100 (Laze)", i + 1);
+        check(label, handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 100);
     }
     check("Ca 6: s20->armor == 0 && s20->hp == 1000",
           s20->armor == 0 && s20->hp == 1000);
-    // Ban them 1 phat Phao Laze (Dam=80) -> tru thang vao HP con 920
-    check("Ca 6: handle_attack(10, 20, 2) == 80",
-          handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 80);
-    check("Ca 6: s20->hp == 920", s20->hp == 920);
-    // s20 sua chua 80 HP (ton 80 Coin)
+    // Theo de: Phao Laze Dam=100 -> het giap nen tru thang 100 vao HP con 900
+    check("Ca 6: handle_attack(10, 20, 2) == 100",
+          handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 100);
+    check("Ca 6: s20->hp == 900", s20->hp == 900);
+    // Theo de: Sua tau 1 Coin/1 HP -> sua 100 HP ton 100 Coin
     int coin_pre_repair = s20->coin;
-    check("Ca 6: repair_ship(20, 80) == 80", repair_ship(20, 80) == 80);
-    check("Ca 6: s20->hp == 1000 && s20->coin == coin_pre_repair - 80",
-          s20->hp == 1000 && s20->coin == coin_pre_repair - 80);
+    check("Ca 6: repair_ship(20, 100) == 100", repair_ship(20, 100) == 100);
+    check("Ca 6: s20->hp == 1000 && s20->coin == coin_pre_repair - 100",
+          s20->hp == 1000 && s20->coin == coin_pre_repair - 100);
     printf("[%s] Ca 6: Ban tru Armor -> HP & Sua tau (1 Coin = 1 HP) chinh xac\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
