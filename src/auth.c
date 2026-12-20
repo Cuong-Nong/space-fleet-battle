@@ -408,6 +408,7 @@ void handle_logout(int fd) {
 
     char prev_user[USERNAME_SESSION_MAX];
     snprintf(prev_user, sizeof(prev_user), "%s", sessions[fd].username);
+    team_clear_requests(fd);
     session_reset(fd);
     session_open(fd);
     // Theo bài giảng mục 4.3: trả "100 OK" khi kết thúc phiên đăng nhập hợp lệ

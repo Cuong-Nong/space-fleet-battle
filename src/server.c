@@ -60,6 +60,7 @@ static void close_client(int fd) {
             team_remove_member(teams[team_slot].team_id, fd);
         }
     }
+    team_clear_requests(fd);
     session_reset(fd);
     close(fd);
     memset(&clients[fd], 0, sizeof(clients[fd]));
