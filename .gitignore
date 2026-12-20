@@ -7,6 +7,10 @@ server
 client
 test_protocol
 test_logger
+test_session
+test_team
+test_engine
+test_auth
 
 # Log files
 logs/*.log
@@ -14,15 +18,17 @@ logs/*.log
 
 # User credentials data
 users.txt
+test_users.txt
+
+# Coverage artifacts
+build_cov/
+*.gcda
+*.gcno
+*.gcov
 
 # Editor & OS files
 .vscode/
 .idea/
 *.swp
 *~
-
 /build/
-/*.gcov
-/test_engine
-/test_team
-/test_session
