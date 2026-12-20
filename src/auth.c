@@ -383,28 +383,14 @@ void handle_logout(int fd) {
     }
 
     int team_slot = team_find_by_member_fd(fd);
-    if (team_slot >= 0) {
-        if (teams[team_slot].is_in_match) {
-            packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
-            send_packet(fd, &pkt);
-            LOG_WARN("Blocked LOGOUT for fd=%d while team #%d is in match",
-                     fd, teams[team_slot].team_id);
-            return;
-        }
-        if (teams[team_slot].leader_fd == fd) {
-            if (team_delete(teams[team_slot].team_id) != 0) {
-                packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
-                send_packet(fd, &pkt);
-                return;
-            }
-        } else {
-            if (team_remove_member(teams[team_slot].team_id, fd) != 0) {
-                packet_set(&pkt, CMD_ERROR, "999 UNKNOWN ERROR");
-                send_packet(fd, &pkt);
-                return;
-            }
-        }
+    if (team_slot >= 0 && teams[team_slot].is_in_match) {
+        packet_set(&pkt, CMD_ERROR, "207 INVALID STATE");
+        send_packet(fd, &pkt);
+        LOG_WARN("Blocked LOGOUT for fd=%d while team #%d is in match",
+                 fd, teams[team_slot].team_id);
+        return;
     }
+    team_leave(fd);
 
     char prev_user[USERNAME_SESSION_MAX];
     snprintf(prev_user, sizeof(prev_user), "%s", sessions[fd].username);
