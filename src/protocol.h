@@ -25,7 +25,7 @@ typedef enum {
     CMD_LOGOUT,             /* C->S: "" */
 
     /* Quản lý đội */
-    CMD_CREATE_TEAM,        /* C->S: "team_name" */
+    CMD_CREATE_TEAM,        /* C->S: "team_name" (1..32 byte, không chứa '|', ':' và ký tự điều khiển) */
     CMD_DELETE_TEAM,        /* C->S: "team_id" */
     CMD_LIST_TEAMS,         /* C->S: "" */
     CMD_LIST_MEMBERS,       /* C->S: "team_id" */
@@ -53,7 +53,8 @@ typedef enum {
     CMD_GAME_OVER,          /* S->C: "winning_team_id" */
 
     /* Thông báo & phản hồi */
-    CMD_NOTIFY,             /* S->C: "nội dung thông báo tự do" */
+    CMD_NOTIFY,             /* S->C: "nội dung thông báo tự do"
+                               hoặc sự kiện đội: "TEAM_DELETED" (đội trưởng vừa xóa đội) */
     CMD_OK,                 /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
     CMD_ERROR               /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
 } CommandType;
