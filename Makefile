@@ -16,4 +16,4 @@ test: $(TEST_SRCS)
 clean:
 	rm -f test_engine server client src/*.o
 client: src/client.c src/protocol.c src/protocol.h
-	$(CC) $(CFLAGS) -pthread src/client.c src/protocol.c -o $@ -lreadline
+	$(CC) $(CFLAGS) -pthread src/client.c src/protocol.c -o $@

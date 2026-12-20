@@ -6,12 +6,13 @@
 #include <strings.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <poll.h>
 #include <signal.h>
 #include <pthread.h>
-#include <readline/readline.h>
+#include <termios.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -81,34 +82,100 @@ static const char *find_name_by_cmd(int cmd) {
     return NULL;
 }
 
-/* Liệt kê ngắn gọn các tên lệnh hợp lệ khi người dùng gõ sai */
-static void print_available_commands(void) {
-    printf("Cac lenh hop le: ");
-    int first = 1;
-    for (size_t i = 0; i < CMD_TABLE_SIZE; i++) {
-        if (CMD_TABLE[i].can_send) {
-            if (!first) {
-                printf(", ");
-            }
-            printf("%s", CMD_TABLE[i].name);
-            first = 0;
-        }
+typedef enum { AUTH, LOBBY, TEAM, MATCH } Screen;
+static Screen screen;
+static const char *const titles[] = {"TAI KHOAN", "SANH", "DOI", "TRAN DAU"};
+
+static int visible(int cmd) {
+    if (screen == AUTH) return cmd == CMD_LOGIN || cmd == CMD_REGISTER;
+    if (screen == MATCH) return cmd >= CMD_CHEST_ANSWER && cmd <= CMD_REPAIR;
+    switch (cmd) {
+        case CMD_LOGOUT: case CMD_LIST_TEAMS: case CMD_LIST_MEMBERS:
+            return 1;
+        case CMD_CREATE_TEAM: case CMD_JOIN_REQUEST: case CMD_INVITE_ACCEPT:
+            return screen == LOBBY;
+        default:
+            return screen == TEAM && cmd >= CMD_DELETE_TEAM && cmd <= CMD_START_GAME;
     }
-    printf(", help, quit\n");
 }
 
-/* In bảng hướng dẫn chi tiết các lệnh và định dạng payload */
 static void print_help(void) {
-    printf("=== DANH SACH LENH CLIENT ===\n");
-    printf("Cu phap: <TEN_LENH> [payload]\n");
-    for (size_t i = 0; i < CMD_TABLE_SIZE; i++) {
-        if (CMD_TABLE[i].can_send) {
-            printf("  %-18s : %s\n", CMD_TABLE[i].name, CMD_TABLE[i].payload_fmt);
-        }
+    printf("=== %s ===\n", titles[screen]);
+    for (size_t i = 0; i < CMD_TABLE_SIZE; ++i) {
+        const CommandEntry *entry = &CMD_TABLE[i];
+        if (entry->can_send && visible(entry->cmd))
+            printf("  %-18s %s\n", entry->name, entry->payload_fmt);
     }
-    printf("  %-18s : Hien thi huong dan nay\n", "HELP");
-    printf("  %-18s : Thoat chuong trinh\n", "QUIT");
-    printf("=============================\n");
+    puts("HELP: xem menu | QUIT: thoat");
+}
+
+static int digits(const char *text, size_t len) {
+    if (!len || len > 10 || strspn(text, "0123456789") != len) return 0;
+    long n = strtol(text, NULL, 10);
+    return n > 0 && n <= INT_MAX;
+}
+
+static int valid_args(int cmd, const char *arg) {
+    const char *sep = strchr(arg, '|');
+    if (sep && (sep == arg || !sep[1] || strchr(sep + 1, '|'))) return 0;
+    const char *value = sep ? sep + 1 : NULL;
+    switch (cmd) {
+        case CMD_REGISTER: case CMD_LOGIN:
+            return sep != NULL;
+        case CMD_CREATE_TEAM: case CMD_KICK_MEMBER: case CMD_INVITE:
+            return *arg && !sep;
+        case CMD_LIST_MEMBERS: case CMD_JOIN_REQUEST: case CMD_DELETE_TEAM:
+        case CMD_CHALLENGE: case CMD_REPAIR:
+            return !sep && digits(arg, strlen(arg));
+        case CMD_JOIN_APPROVE: case CMD_INVITE_ACCEPT: case CMD_CHALLENGE_ACCEPT:
+            return sep && (cmd == CMD_JOIN_APPROVE || digits(arg, sep - arg)) &&
+                   (!strcmp(value, "0") || !strcmp(value, "1"));
+        case CMD_BUY_ITEM:
+            return strlen(arg) == 1 && *arg >= '1' && *arg <= '6';
+        case CMD_ATTACK:
+            return sep && !value[1] && *value >= '1' && *value <= '3';
+        case CMD_CHEST_ANSWER:
+            return sep && digits(arg, sep - arg);
+        default:
+            return !*arg;
+    }
+}
+
+/* OK/ERROR replies carry no request ID. Match them in TCP order. */
+typedef struct {
+    int cmd;
+    int accepted;
+} Request;
+#define QUEUE_SIZE 64
+static Request requests[QUEUE_SIZE];
+static size_t head, pending;
+
+static void update_screen(const Packet *packet) {
+    Screen previous = screen;
+    int cmd = packet->header.command_type;
+    const char *text = packet->payload;
+    if ((cmd == CMD_OK || cmd == CMD_ERROR) && pending) {
+        Request req = requests[head];
+        head = (head + 1) % QUEUE_SIZE;
+        --pending;
+        if (cmd == CMD_ERROR) return;
+        switch (req.cmd) {
+            case CMD_LOGIN: case CMD_DELETE_TEAM: case CMD_LEAVE_TEAM:
+                screen = LOBBY;
+                break;
+            case CMD_LOGOUT: screen = AUTH; break;
+            case CMD_CREATE_TEAM: screen = TEAM; break;
+            case CMD_INVITE_ACCEPT: if (req.accepted) screen = TEAM; break;
+            case CMD_CHALLENGE_ACCEPT: if (req.accepted) screen = MATCH; break;
+            case CMD_START_GAME: screen = MATCH; break;
+        }
+    } else if (cmd == CMD_NOTIFY) {
+        if (!strncmp(text, "JOIN_APPROVED|", 14)) screen = TEAM;
+        else if (!strcmp(text, "KICKED") || !strcmp(text, "TEAM_DELETED")) screen = LOBBY;
+        else if (!strncmp(text, "MATCH_START", 11)) screen = MATCH;
+    } else if (cmd == CMD_GAME_OVER) screen = TEAM;
+    else if (cmd == CMD_STATE_UPDATE || cmd == CMD_BROADCAST_CHEST) screen = MATCH;
+    if (screen != previous) print_help();
 }
 
 /* Tạo socket TCP và kết nối tới server theo IP và port */
@@ -144,7 +211,7 @@ typedef struct {
     int events;
 } Receiver;
 
-/* Forward whole packets. Only the main thread touches Readline or stdout. */
+/* Forward whole packets. Only the main thread touches terminal input or stdout. */
 static void *receive_packets(void *arg) {
     Receiver *rx = arg;
     Packet packet = {0};
@@ -177,7 +244,17 @@ static void submit(char *line) {
     } else {
         int cmd = find_cmd_by_name(name);
         if (cmd < 0) {
-            print_available_commands();
+            print_help();
+            return;
+        }
+        if (!valid_args(cmd, payload)) {
+            for (size_t i = 0; i < CMD_TABLE_SIZE; ++i)
+                if (CMD_TABLE[i].cmd == cmd)
+                    printf("Cu phap: %s %s\n", name, CMD_TABLE[i].payload_fmt);
+            return;
+        }
+        if (pending == QUEUE_SIZE) {
+            puts("Vui long cho phan hoi tu server.");
             return;
         }
         if (strlen(payload) > MAX_LEN) {
@@ -189,17 +266,62 @@ static void submit(char *line) {
         if (send_packet(server_fd, &packet) < 0) {
             perror("send_packet");
             done = result = 1;
+        } else {
+            const char *sep = strchr(payload, '|');
+            requests[(head + pending) % QUEUE_SIZE] =
+                (Request){cmd, sep && !strcmp(sep + 1, "1")};
+            ++pending;
         }
     }
 }
 
-static void on_line(char *line) {
-    submit(line);
-    free(line);
-    if (done) rl_callback_handler_remove();
+static volatile sig_atomic_t interrupted;
+
+static void stop_input(int sig) {
+    interrupted = sig;
+}
+
+typedef struct {
+    char line[MAX_LEN + 64];
+    size_t len;
+    int overflow;
+} Input;
+
+static void prompt(const Input *input) {
+    printf("\r\033[2K> %s", input->line);
+}
+
+static void input_byte(Input *input, unsigned char c, int tty) {
+    if (c == '\n' || (tty && c == '\r')) {
+        if (tty) putchar('\n');
+        if (input->overflow) puts("Dong lenh qua dai.");
+        else submit(input->line);
+        *input = (Input){0};
+        if (tty && !done) prompt(input);
+    } else if (tty && c == 4 && !input->len) {
+        done = 1;
+    } else if (tty && c == 21) {
+        *input = (Input){0};
+        prompt(input);
+    } else if (tty && (c == 127 || c == 8)) {
+        if (input->len) {
+            do {
+                --input->len;
+            } while (input->len && (input->line[input->len] & 0xc0) == 0x80);
+            input->line[input->len] = '\0';
+            prompt(input);
+        }
+    } else if (c >= 32 || c == '\t') {
+        if (input->len + 1 >= sizeof input->line) input->overflow = 1;
+        else {
+            input->line[input->len++] = c;
+            if (tty) putchar(c);
+        }
+    }
 }
 
 static void show_packet(const Packet *packet) {
+    update_screen(packet);
     const char *name = find_name_by_cmd(packet->header.command_type);
     printf("[SERVER] %s %s\n", name ? name : "UNKNOWN", packet->payload);
 }
@@ -224,16 +346,34 @@ static int run_client(int sock) {
 
     int tty = isatty(STDIN_FILENO);
     setbuf(stdout, NULL);
-    puts("HELP: danh sach lenh | QUIT: thoat");
+    print_help();
+    struct termios saved;
+    Input input = {0};
     if (tty) {
-        rl_bind_key('\t', rl_insert);
-        rl_callback_handler_install("> ", on_line);
-    } else {
-        setbuf(stdin, NULL);
+        struct sigaction action = {.sa_handler = stop_input};
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGINT, &action, NULL);
+        sigaction(SIGTERM, &action, NULL);
+        sigaction(SIGHUP, &action, NULL);
+        if (tcgetattr(STDIN_FILENO, &saved) < 0) {
+            perror("tcgetattr");
+            result = 1;
+            goto cleanup;
+        }
+        struct termios mode = saved;
+        mode.c_lflag &= ~(ICANON | ECHO);
+        mode.c_cc[VMIN] = 1;
+        mode.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) < 0) {
+            perror("tcsetattr");
+            result = 1;
+            goto cleanup;
+        }
+        prompt(&input);
     }
     struct pollfd fds[] = {{events[0], POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
-    while (!done) {
-        if (poll(fds, 2, -1) < 0) {
+    while (!done && !interrupted) {
+        if (poll(fds, 2, 250) < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             result = 1;
@@ -241,30 +381,26 @@ static int run_client(int sock) {
         }
         if (fds[0].revents) {
             Packet packet;
-            if (tty) rl_clear_visible_line();
+            if (tty) printf("\r\033[2K");
             if (recv(events[0], &packet, sizeof packet, 0) <= 0) {
                 puts("Server da dong ket noi.");
                 break;
             }
             show_packet(&packet);
-            if (tty) {
-                rl_on_new_line();
-                rl_redisplay();
-            }
+            if (tty) prompt(&input);
         }
         if (fds[1].revents) {
-            if (tty) {
-                rl_callback_read_char();
-            } else {
-                char *line = NULL;
-                size_t size = 0;
-                if (getline(&line, &size, stdin) < 0) done = 1;
-                else submit(line);
-                free(line);
+            unsigned char c;
+            ssize_t n = read(STDIN_FILENO, &c, 1);
+            if (n == 1) input_byte(&input, c, tty);
+            else if (n == 0 || errno != EINTR) {
+                if (input.len && !input.overflow) submit(input.line);
+                break;
             }
         }
     }
-    if (tty && !done) rl_callback_handler_remove();
+    if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+cleanup:
     shutdown(sock, SHUT_RDWR);
     shutdown(events[0], SHUT_RDWR);
     pthread_join(thread, NULL);
