@@ -27,6 +27,9 @@ int team_is_member(int team_id, int fd);
 int team_add_member(int team_id, int fd);
 int team_remove_member(int team_id, int fd);
 
+/* Hủy mọi lời mời và đơn xin của fd; gọi khi đăng xuất/mất kết nối vì fd sẽ được dùng lại */
+void team_clear_requests(int fd);
+
 int team_create(int leader_fd, const char *team_name);
 int team_delete(int team_id);
 int team_init(void);

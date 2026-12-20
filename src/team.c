@@ -11,13 +11,14 @@
 
 Team teams[MAX_TEAMS];
 
-typedef struct {
-    int target_fd;
-    int team_id;
-    int active;
-} PendingInvite;
+/*
+ * Yêu cầu vào đội đang chờ trả lời, tra theo [ô đội][fd người chơi]. Mỗi ô là tổ hợp bit PENDING_*.
+ * Mỗi cặp (đội, người chơi) có sẵn một ô nên không thể bị đầy và không có yêu cầu trùng.
+ */
+#define PENDING_JOIN   1    /* Người chơi xin vào, chờ đội trưởng duyệt */
+#define PENDING_INVITE 2    /* Đội trưởng mời, chờ người chơi trả lời */
 
-static PendingInvite pending_invites[MAX_TEAMS * TEAM_MAX_MEMBERS];
+static unsigned char pending_requests[MAX_TEAMS][MAX_CLIENTS];
 
 static int valid_team_slot(int slot) {
     return slot >= 0 && slot < MAX_TEAMS;
@@ -59,6 +60,20 @@ static int valid_team_name(const char *name) {
     return 1;
 }
 
+/*
+ * Tách payload "đối tượng|1 hoặc 0" ngay trên bộ đệm (payload còn lại phần đối tượng).
+ * Trả 1 nếu đồng ý, 0 nếu từ chối, -1 nếu sai định dạng.
+ */
+static int split_decision(char *payload) {
+    char *separator = payload == NULL ? NULL : strchr(payload, '|');
+    if (separator == NULL || separator == payload ||
+        (strcmp(separator + 1, "0") != 0 && strcmp(separator + 1, "1") != 0)) {
+        return -1;
+    }
+    *separator = '\0';
+    return separator[1] - '0';
+}
+
 static void send_response(int fd, int command_type, const char *payload) {
     Packet pkt;
     packet_set(&pkt, command_type, payload);
@@ -77,10 +92,15 @@ void team_init_all(void) {
             teams[i].member_fds[m] = -1;
         }
     }
-    memset(pending_invites, 0, sizeof(pending_invites));
-    for (int i = 0; i < (int)(MAX_TEAMS * TEAM_MAX_MEMBERS); i++) {
-        pending_invites[i].team_id = -1;
-        pending_invites[i].target_fd = -1;
+    memset(pending_requests, 0, sizeof(pending_requests));
+}
+
+void team_clear_requests(int fd) {
+    if (fd < 0 || fd >= MAX_CLIENTS) {
+        return;
+    }
+    for (int i = 0; i < MAX_TEAMS; i++) {
+        pending_requests[i][fd] = 0;
     }
 }
 
@@ -168,6 +188,8 @@ int team_add_member(int team_id, int fd) {
     if (session_is_valid_fd(fd)) {
         sessions[fd].team_id = team_id;
     }
+    /* Đã có đội thì mọi lời mời và đơn xin khác của người này hết hiệu lực */
+    team_clear_requests(fd);
     return 0;
 }
 
@@ -227,6 +249,7 @@ int team_create(int leader_fd, const char *team_name) {
     if (session_is_valid_fd(leader_fd)) {
         sessions[leader_fd].team_id = team_id;
     }
+    team_clear_requests(leader_fd);
     LOG_INFO("Team #%d created by fd=%d", team_id, leader_fd);
     return team_id;
 }
@@ -254,6 +277,8 @@ int team_delete(int team_id) {
     for (int i = 0; i < TEAM_MAX_MEMBERS; i++) {
         teams[slot].member_fds[i] = -1;
     }
+    /* team_id sẽ được dùng lại nên yêu cầu của đội cũ không được áp dụng cho đội mới */
+    memset(pending_requests[slot], 0, sizeof(pending_requests[slot]));
     LOG_INFO("Team #%d deleted", team_id);
     return 0;
 }
@@ -363,17 +388,24 @@ void handle_list_members(int fd, char *payload) {
 
 void handle_join_request(int fd, char *payload) {
     int team_id = parse_positive_int(payload);
+    if (team_id < 0) {
+        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
     int slot = team_find_by_id(team_id);
     if (slot < 0) {
         send_response(fd, CMD_ERROR, "205 NOT FOUND");
         return;
     }
+    /* Đơn đang chờ duyệt thì từ chối gửi lại để không làm phiền đội trưởng */
     if (team_find_by_member_fd(fd) != -1 ||
         teams[slot].member_count >= TEAM_MAX_MEMBERS ||
-        teams[slot].is_in_match) {
+        teams[slot].is_in_match ||
+        (pending_requests[slot][fd] & PENDING_JOIN)) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
+    pending_requests[slot][fd] |= PENDING_JOIN;
     char notification[MAX_LEN + 1];
     snprintf(notification, sizeof(notification),
              "JOIN_REQUEST|%d|%s", team_id, sessions[fd].username);
@@ -382,13 +414,11 @@ void handle_join_request(int fd, char *payload) {
 }
 
 void handle_join_approve(int fd, char *payload) {
-    char *separator = payload == NULL ? NULL : strchr(payload, '|');
-    if (payload == NULL || separator == NULL) {
+    int accept = split_decision(payload);
+    if (accept < 0) {
         send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
         return;
     }
-    *separator = '\0';
-    int accept = atoi(separator + 1);
     int slot = team_find_by_leader_fd(fd);
     if (slot < 0) {
         send_response(fd, CMD_ERROR, "203 DENIED");
@@ -399,30 +429,32 @@ void handle_join_approve(int fd, char *payload) {
         send_response(fd, CMD_ERROR, "205 NOT FOUND");
         return;
     }
-    if (accept == 1) {
-        if (team_add_member(teams[slot].team_id, target_fd) == 0) {
-            char notify[MAX_LEN + 1];
-            snprintf(notify, sizeof(notify), "JOIN_APPROVED|%d",
-                     teams[slot].team_id);
-            send_response(target_fd, CMD_NOTIFY, notify);
-            send_response(fd, CMD_OK, "100 OK");
-            return;
-        }
-        send_response(fd, CMD_ERROR, "203 DENIED");
-    } else {
-        send_response(target_fd, CMD_NOTIFY, "JOIN_REJECTED");
-        send_response(fd, CMD_OK, "100 OK");
-    }
-}
-
-void handle_invite(int fd, char *payload) {
-    int slot = team_find_by_leader_fd(fd);
-    if (slot < 0) {
+    /* Chỉ duyệt được người đã thật sự gửi đơn xin vào đúng đội này */
+    if (!(pending_requests[slot][target_fd] & PENDING_JOIN)) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
+    /* Đội đầy hoặc đang trong trận: giữ lại đơn để đội trưởng duyệt lại sau */
+    if (accept && team_add_member(teams[slot].team_id, target_fd) != 0) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
+    }
+    pending_requests[slot][target_fd] &= (unsigned char)~PENDING_JOIN;
+    char notification[MAX_LEN + 1];
+    snprintf(notification, sizeof(notification), "%s|%d",
+             accept ? "JOIN_APPROVED" : "JOIN_REJECTED", teams[slot].team_id);
+    send_response(target_fd, CMD_NOTIFY, notification);
+    send_response(fd, CMD_OK, "100 OK");
+}
+
+void handle_invite(int fd, char *payload) {
     if (payload == NULL || *payload == '\0') {
         send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
+    int slot = team_find_by_leader_fd(fd);
+    if (slot < 0) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
     int target_fd = session_find_by_username(payload);
@@ -432,24 +464,12 @@ void handle_invite(int fd, char *payload) {
     }
     if (teams[slot].member_count >= TEAM_MAX_MEMBERS ||
         team_find_by_member_fd(target_fd) != -1 ||
-        teams[slot].is_in_match) {
+        teams[slot].is_in_match ||
+        (pending_requests[slot][target_fd] & PENDING_INVITE)) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
-    PendingInvite *pending = NULL;
-    for (int i = 0; i < (int)(MAX_TEAMS * TEAM_MAX_MEMBERS); i++) {
-        if (!pending_invites[i].active) {
-            pending = &pending_invites[i];
-            break;
-        }
-    }
-    if (pending == NULL) {
-        send_response(fd, CMD_ERROR, "999 UNKNOWN ERROR");
-        return;
-    }
-    pending->active = 1;
-    pending->target_fd = target_fd;
-    pending->team_id = teams[slot].team_id;
+    pending_requests[slot][target_fd] |= PENDING_INVITE;
     char notification[MAX_LEN + 1];
     snprintf(notification, sizeof(notification), "INVITE|%d|%s",
              teams[slot].team_id, teams[slot].team_name);
@@ -458,37 +478,30 @@ void handle_invite(int fd, char *payload) {
 }
 
 void handle_invite_accept(int fd, char *payload) {
-    char *separator = payload == NULL ? NULL : strchr(payload, '|');
-    if (payload == NULL || separator == NULL) {
+    int accept = split_decision(payload);
+    int team_id = accept < 0 ? -1 : parse_positive_int(payload);
+    if (team_id < 0) {
         send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
         return;
     }
-    *separator = '\0';
-    int team_id = parse_positive_int(payload);
-    int accept = atoi(separator + 1);
-    PendingInvite *pending = NULL;
-    for (int i = 0; i < (int)(MAX_TEAMS * TEAM_MAX_MEMBERS); i++) {
-        if (pending_invites[i].active &&
-            pending_invites[i].target_fd == fd &&
-            pending_invites[i].team_id == team_id) {
-            pending = &pending_invites[i];
-            break;
-        }
-    }
-    if (pending == NULL) {
+    /* Chỉ đúng người được mời mới trả lời được; đội đã xóa thì lời mời cũng không còn */
+    int slot = team_find_by_id(team_id);
+    if (slot < 0 || !(pending_requests[slot][fd] & PENDING_INVITE)) {
         send_response(fd, CMD_ERROR, "203 DENIED");
         return;
     }
-    pending->active = 0;
-    if (accept == 1) {
-        if (team_add_member(team_id, fd) == 0) {
-            send_response(fd, CMD_OK, "100 OK");
-        } else {
-            send_response(fd, CMD_ERROR, "203 DENIED");
-        }
-    } else {
-        send_response(fd, CMD_OK, "100 OK");
+    /* Đội đầy hoặc đang trong trận: giữ lại lời mời để người chơi thử lại sau */
+    if (accept && team_add_member(team_id, fd) != 0) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
     }
+    pending_requests[slot][fd] &= (unsigned char)~PENDING_INVITE;
+    char notification[MAX_LEN + 1];
+    snprintf(notification, sizeof(notification), "%s|%d|%s",
+             accept ? "INVITE_ACCEPTED" : "INVITE_REJECTED",
+             team_id, sessions[fd].username);
+    send_response(teams[slot].leader_fd, CMD_NOTIFY, notification);
+    send_response(fd, CMD_OK, "100 OK");
 }
 
 void handle_leave_team(int fd, char *payload) {
