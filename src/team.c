@@ -1,5 +1,6 @@
 #include "team.h"
 #include "session.h"
+#include "game_logic.h"
 #include "logger.h"
 
 #include <ctype.h>
@@ -19,6 +20,9 @@ Team teams[MAX_TEAMS];
 #define PENDING_INVITE 2    /* Đội trưởng mời, chờ người chơi trả lời */
 
 static unsigned char pending_requests[MAX_TEAMS][MAX_CLIENTS];
+
+/* Lời thách đấu đang chờ trả lời, tra theo [ô đội thách đấu][ô đội bị thách đấu] */
+static unsigned char pending_challenges[MAX_TEAMS][MAX_TEAMS];
 
 static int valid_team_slot(int slot) {
     return slot >= 0 && slot < MAX_TEAMS;
@@ -93,6 +97,7 @@ void team_init_all(void) {
         }
     }
     memset(pending_requests, 0, sizeof(pending_requests));
+    memset(pending_challenges, 0, sizeof(pending_challenges));
 }
 
 void team_clear_requests(int fd) {
@@ -193,6 +198,14 @@ int team_add_member(int team_id, int fd) {
     return 0;
 }
 
+/* Hủy mọi lời thách đấu mà đội này đã gửi hoặc đã nhận */
+static void clear_challenges(int slot) {
+    for (int i = 0; i < MAX_TEAMS; i++) {
+        pending_challenges[slot][i] = 0;
+        pending_challenges[i][slot] = 0;
+    }
+}
+
 /* Đưa một ô đội về trạng thái trống và hủy mọi yêu cầu đang chờ của đội đó */
 static void clear_team_slot(int slot) {
     teams[slot].team_id = -1;
@@ -200,11 +213,13 @@ static void clear_team_slot(int slot) {
     teams[slot].member_count = 0;
     teams[slot].team_name[0] = '\0';
     teams[slot].is_in_match = 0;
+    teams[slot].match_id = 0;
     for (int i = 0; i < TEAM_MAX_MEMBERS; i++) {
         teams[slot].member_fds[i] = -1;
     }
     /* team_id sẽ được dùng lại nên yêu cầu của đội cũ không được áp dụng cho đội mới */
     memset(pending_requests[slot], 0, sizeof(pending_requests[slot]));
+    clear_challenges(slot);
 }
 
 int team_remove_member(int team_id, int fd) {
@@ -221,6 +236,7 @@ int team_remove_member(int team_id, int fd) {
             teams[slot].member_fds[teams[slot].member_count] = -1;
             if (session_is_valid_fd(fd)) {
                 sessions[fd].team_id = -1;
+                sessions[fd].is_in_game = 0;
             }
             if (teams[slot].member_count == 0) {
                 clear_team_slot(slot);
@@ -308,6 +324,14 @@ static void notify_team(int slot, const char *message) {
     }
 }
 
+/* Chuyển lời thách đấu của đội challenger tới đội trưởng đội target */
+static void notify_challenge(int challenger, int target) {
+    char message[MAX_LEN + 1];
+    snprintf(message, sizeof(message), "CHALLENGE|%d|%s",
+             teams[challenger].team_id, teams[challenger].team_name);
+    send_response(teams[target].leader_fd, CMD_NOTIFY, message);
+}
+
 int team_leave(int fd) {
     int slot = team_find_by_member_fd(fd);
     if (slot < 0) {
@@ -334,7 +358,12 @@ int team_leave(int fd) {
     snprintf(message, sizeof(message), "LEADER_CHANGED|%d|%s",
              team_id, sessions[leader_fd].username);
     notify_team(slot, message);
-    /* Đội trưởng mới chưa từng thấy các đơn đang chờ nên cần chuyển tiếp lại */
+    /* Đội trưởng mới chưa từng thấy các đơn và lời thách đấu đang chờ nên cần chuyển tiếp lại */
+    for (int i = 0; i < MAX_TEAMS; i++) {
+        if (pending_challenges[i][slot]) {
+            notify_challenge(i, slot);
+        }
+    }
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (pending_requests[slot][i] & PENDING_JOIN) {
             snprintf(message, sizeof(message), "JOIN_REQUEST|%d|%s",
@@ -611,4 +640,110 @@ void handle_kick_member(int fd, char *payload) {
         }
     }
     send_response(fd, CMD_OK, "100 OK");
+}
+
+void handle_challenge(int fd, char *payload) {
+    int target_id = parse_positive_int(payload);
+    if (target_id < 0) {
+        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
+    int slot = team_find_by_leader_fd(fd);
+    if (slot < 0) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
+    }
+    int target = team_find_by_id(target_id);
+    if (target < 0) {
+        send_response(fd, CMD_ERROR, "205 NOT FOUND");
+        return;
+    }
+    if (teams[slot].is_in_match || teams[target].is_in_match) {
+        send_response(fd, CMD_ERROR, "207 INVALID STATE");
+        return;
+    }
+    if (target == slot || pending_challenges[slot][target]) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
+    }
+    pending_challenges[slot][target] = 1;
+    notify_challenge(slot, target);
+    send_response(fd, CMD_OK, "100 OK");
+}
+
+/* Khóa một đội và toàn bộ thành viên vào trận match_id */
+static void enter_match(int slot, int match_id) {
+    teams[slot].is_in_match = 1;
+    teams[slot].match_id = match_id;
+    for (int i = 0; i < teams[slot].member_count; i++) {
+        sessions[teams[slot].member_fds[i]].is_in_game = 1;
+    }
+    clear_challenges(slot);
+}
+
+void handle_challenge_accept(int fd, char *payload) {
+    int accept = split_decision(payload);
+    int challenger_id = accept < 0 ? -1 : parse_positive_int(payload);
+    if (challenger_id < 0) {
+        send_response(fd, CMD_ERROR, "200 INVALID FORMAT");
+        return;
+    }
+    /* Chỉ đội trưởng của đội thật sự được thách đấu mới trả lời được */
+    int slot = team_find_by_leader_fd(fd);
+    int challenger = team_find_by_id(challenger_id);
+    if (slot < 0 || challenger < 0 || !pending_challenges[challenger][slot]) {
+        send_response(fd, CMD_ERROR, "203 DENIED");
+        return;
+    }
+    char message[MAX_LEN + 1];
+    if (!accept) {
+        pending_challenges[challenger][slot] = 0;
+        snprintf(message, sizeof(message), "CHALLENGE_REJECTED|%d|%s",
+                 teams[slot].team_id, teams[slot].team_name);
+        send_response(teams[challenger].leader_fd, CMD_NOTIFY, message);
+        send_response(fd, CMD_OK, "100 OK");
+        return;
+    }
+
+    /* enter_match() hủy mọi lời thách đấu của 2 đội nên ở đây cả hai chắc chắn chưa vào trận */
+    Match *match = create_match(teams[challenger].team_id, teams[challenger].member_fds,
+                                teams[challenger].member_count,
+                                teams[slot].team_id, teams[slot].member_fds,
+                                teams[slot].member_count);
+    if (match == NULL) {
+        send_response(fd, CMD_ERROR, "999 UNKNOWN ERROR");
+        return;
+    }
+    enter_match(challenger, match->match_id);
+    enter_match(slot, match->match_id);
+    snprintf(message, sizeof(message), "MATCH_START|%d|%d|%d",
+             match->match_id, match->team1_id, match->team2_id);
+    notify_team(challenger, message);
+    notify_team(slot, message);
+    send_response(fd, CMD_OK, "100 OK");
+}
+
+int team_finish_match(int match_id, int winning_team_id) {
+    if (find_match_by_id(match_id) == NULL) {
+        return -1;
+    }
+    destroy_match(match_id);
+
+    char payload[32];
+    snprintf(payload, sizeof(payload), "%d", winning_team_id);
+    /* So theo match_id, không theo team_id: id của đội đã giải tán có thể được đội mới dùng lại */
+    for (int slot = 0; slot < MAX_TEAMS; slot++) {
+        if (teams[slot].team_id == -1 || teams[slot].match_id != match_id) {
+            continue;
+        }
+        teams[slot].is_in_match = 0;
+        teams[slot].match_id = 0;
+        for (int i = 0; i < teams[slot].member_count; i++) {
+            int fd = teams[slot].member_fds[i];
+            sessions[fd].is_in_game = 0;
+            send_response(fd, CMD_GAME_OVER, payload);
+        }
+    }
+    LOG_INFO("Match #%d finished, winning team #%d", match_id, winning_team_id);
+    return 0;
 }

@@ -56,16 +56,18 @@ make coverage
 make all
 python3 -B tests/test_client.py
 python3 -B tests/test_2v2.py
+python3 -B tests/test_lobby.py
 ```
 
 - `make test` chạy các bộ kiểm thử C với log và dữ liệu tạm. `make coverage` xuất các tệp `.gcov` cho các mô-đun dùng chung, không tính hai chương trình chính. Dùng `make clean` để dọn kết quả.
 - `test_client.py` mô phỏng server để kiểm tra thông báo khi đang gõ lệnh, bảng chiến trường, gói sai định dạng, kết thúc trận và mất kết nối. Gói `STATE_UPDATE` cũ chỉ có tên, HP, tổng giáp và coin. Dạng mở rộng đề xuất trong `src/protocol.h` bổ sung giáp thứ hai, vũ khí/đạn và mục tiêu địch. Server phải gửi dạng này để hiển thị đủ thông tin.
-- `test_2v2.py` chạy server thật và bốn client trên bốn terminal giả lập riêng, dùng thư mục tạm. Kịch bản kiểm tra đến bước gửi thách đấu. Mã thoát 2 báo server từ chối thách đấu với mã 207.
+- `test_2v2.py` chạy server thật và bốn client trên bốn terminal giả lập riêng, dùng thư mục tạm. Kịch bản kiểm tra đến khi cả bốn người vào trận.
+- `test_lobby.py` chạy server thật với sáu kết nối đồng thời, kiểm tra đủ 8 thao tác đội, thách đấu và phân quyền trong trận.
 
 ### Kết quả kiểm tra issue #7 trên nền main a0fbc89
 
 Bốn người chơi đăng ký và đăng nhập thành công. Alpha tạo Blue, Bravo gửi `JOIN_REQUEST 1`, Alpha duyệt bằng `JOIN_APPROVE bravo|1`. Charlie tạo Red, mời Delta bằng `INVITE delta`. Delta gửi `INVITE_ACCEPT 2|1`. Hai lệnh `LIST_MEMBERS` xác nhận mỗi đội có hai thành viên.
 
-**Lỗi có thể tái hiện** — Alpha gửi `CHALLENGE 2`. Mong đợi Charlie nhận lời thách đấu. Thực tế Alpha nhận `207 INVALID STATE` vì `src/server.c` chưa xử lý `CMD_CHALLENGE` và đi vào nhánh mặc định. Theo dõi phần tích hợp trong [#5](https://github.com/Cuong-Nong/space-fleet-battle/issues/5) và [#6](https://github.com/Cuong-Nong/space-fleet-battle/issues/6).
+**Đã xử lý trong [#6](https://github.com/Cuong-Nong/space-fleet-battle/issues/6)** — Trước đây `CHALLENGE 2` trả `207 INVALID STATE` vì server chưa xử lý `CMD_CHALLENGE`. Hiện Charlie nhận lời thách đấu, gửi `CHALLENGE_ACCEPT 1|1` và cả bốn người vào trận. Các lệnh trong trận (bắn, mua đồ, trả lời rương) thuộc [#5](https://github.com/Cuong-Nong/space-fleet-battle/issues/5).
 
 Chưa kiểm thử được trận thật từ lúc nhận thách đấu đến khi có đội thắng. Repo chưa có danh sách chi tiết 39 đầu điểm để đối chiếu.

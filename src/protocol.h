@@ -64,7 +64,10 @@ typedef enum {
                                "KICKED" (gửi người bị đuổi)
                                "MEMBER_LEFT|team_id|username",
                                "MEMBER_KICKED|team_id|username",
-                               "LEADER_CHANGED|team_id|username" (gửi thành viên còn lại) */
+                               "LEADER_CHANGED|team_id|username" (gửi thành viên còn lại)
+                               "CHALLENGE|team_id|team_name" (gửi đội trưởng bị thách đấu)
+                               "CHALLENGE_REJECTED|team_id|team_name" (gửi đội trưởng thách đấu)
+                               "MATCH_START|match_id|team1_id|team2_id" (gửi cả 2 đội) */
     CMD_OK,                 /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
     CMD_ERROR               /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
 } CommandType;
