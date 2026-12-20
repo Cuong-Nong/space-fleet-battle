@@ -3,7 +3,9 @@
 
 /*
  * Quy ước giao thức:
- * - Header 8 byte (2 số int32_t theo network byte order): payload_len, command_type.
+ * - [ngoài bài giảng] Header nhị phân cố định 8 byte (2 số int32_t theo network byte order):
+ *   payload_len, command_type. Cần dùng để tách ranh giới gói tin trên luồng byte TCP
+ *   (tránh dính/tách gói như lưu ý ở bài tập 2.1); mục 4.3 chỉ minh họa giao thức text kết thúc bằng '\n'.
  * - Payload: chuỗi text (tối đa 1024 byte), các trường phân tách bằng ký tự '|'.
  * - Giá trị trả về của send_packet / recv_packet:
  *     > 0: Thành công (số byte đã gửi/nhận).
@@ -54,6 +56,7 @@ typedef enum {
     CMD_ERROR               /* S->C: "<mã> <TEXT>[|dữ liệu kèm theo]" */
 } CommandType;
 
+// Theo bài giảng mục 4.3: thiết kế mã phản hồi 3 chữ số (100 OK, 2xx lỗi, 999 UNKNOWN ERROR)
 /* Mã phản hồi từ Server */
 #define RC_OK                 100  /* OK */
 #define RC_INVALID_FORMAT     200  /* INVALID FORMAT */
