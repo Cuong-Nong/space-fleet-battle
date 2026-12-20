@@ -7,7 +7,7 @@
 #include <sys/types.h>
 #include <errno.h>
 
-/* Mutex bảo vệ tránh tranh chấp ghi log giữa nhiều luồng */
+// Theo bài giảng mục 3.4: dùng pthread_mutex_t với PTHREAD_MUTEX_INITIALIZER để đồng bộ vùng ghi log chung
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
@@ -22,7 +22,11 @@ void log_event(const char *level, const char *message) {
         message = "";
     }
 
-    /* 1. Lấy thời gian hiện tại chính xác và định dạng chuỗi */
+    /*
+     * 1. Lấy thời gian hiện tại và định dạng chuỗi.
+     * [ngoài bài giảng] Dùng time(), localtime_r() (bản an toàn đa luồng thay cho localtime()),
+     * và strftime() để gắn nhãn thời gian như bài tập 2.5 yêu cầu.
+     */
     time_t now = time(NULL);
     struct tm tm_buf;
     localtime_r(&now, &tm_buf);
@@ -30,21 +34,21 @@ void log_event(const char *level, const char *message) {
     char time_str[32];
     strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", &tm_buf);
 
-    /* 2. Khóa mutex để đảm bảo an toàn đa luồng */
+    // Theo bài giảng mục 3.4: khóa mutex trước khi vào vùng găng (stdout và file log)
     pthread_mutex_lock(&log_mutex);
 
     /* 3. In ra màn hình console (stdout) */
     printf("[%s] [%s] %s\n", time_str, level, message);
     fflush(stdout);
 
-    /* 4. Tự động tạo thư mục logs/ nếu chưa có */
+    // [ngoài bài giảng] Tự động tạo thư mục logs/ bằng mkdir() nếu chưa có; bỏ qua lỗi EEXIST
     if (mkdir("logs", 0755) == -1) {
         if (errno != EEXIST) {
             /* Bỏ qua nếu đã tồn tại, nếu lỗi khác thì vẫn tiếp tục ghi stdout */
         }
     }
 
-    /* 5. Ghi vào file logs/server.log ở chế độ append ("a") */
+    // [ngoài bài giảng] Ghi nối vào file logs/server.log bằng fopen/fprintf/fflush/fclose (phục vụ bài tập 2.5)
     FILE *fp = fopen("logs/server.log", "a");
     if (fp != NULL) {
         fprintf(fp, "[%s] [%s] %s\n", time_str, level, message);
@@ -52,6 +56,6 @@ void log_event(const char *level, const char *message) {
         fclose(fp);
     }
 
-    /* 6. Mở khóa mutex */
+    // Theo bài giảng mục 3.4: mở khóa mutex sau khi kết thúc vùng găng
     pthread_mutex_unlock(&log_mutex);
 }
