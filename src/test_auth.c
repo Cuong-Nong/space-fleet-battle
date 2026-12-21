@@ -3,8 +3,11 @@
 #include "session.h"
 #include "team.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -23,16 +26,123 @@ static void check(const char *name, int condition) {
     }
 }
 
-/* Đọc một gói ở phía client: trả 1 nếu đúng loại lệnh và payload bắt đầu bằng prefix */
+/* Tạo socket lắng nghe TCP loopback 127.0.0.1, cổng 0 để HĐH tự cấp cổng rảnh */
+static int create_loopback_listener(int *out_port) {
+    // Theo bài giảng mục 2.3: tạo TCP socket với IPPROTO_TCP
+    int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_fd < 0) {
+        return -1;
+    }
+
+    // [ngoài bài giảng] Dùng setsockopt(SO_REUSEADDR) để tránh lỗi cổng bận khi chạy test lặp lại
+    int opt = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    // Theo bài giảng mục 2.2: khai báo sockaddr_in loopback 127.0.0.1 bằng inet_addr()
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    // [ngoài bài giảng] Đặt sin_port = 0 để HĐH tự chọn cổng rảnh cho unit test
+    addr.sin_port = 0;
+
+    // Theo bài giảng mục 2.3: gắn địa chỉ với bind() và chuyển sang trạng thái chờ với listen()
+    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(listen_fd, 4) < 0) {
+        close(listen_fd);
+        return -1;
+    }
+
+    // [ngoài bài giảng] Dùng getsockname() và ntohs() lấy cổng thực tế HĐH đã cấp
+    socklen_t len = sizeof(addr);
+    if (getsockname(listen_fd, (struct sockaddr *)&addr, &len) < 0) {
+        close(listen_fd);
+        return -1;
+    }
+
+    *out_port = ntohs(addr.sin_port);
+    return listen_fd;
+}
+
+/* Kết nối client TCP loopback tới cổng chỉ định */
+static int connect_loopback(int port) {
+    // Theo bài giảng mục 2.3: tạo TCP client socket với IPPROTO_TCP
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return -1;
+    }
+
+    // Theo bài giảng mục 2.2 & 2.3: điền sockaddr_in (127.0.0.1, htons(port)) và gọi connect()
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    addr.sin_port = htons((uint16_t)port);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+/* Tạo cặp socket TCP loopback đã kết nối: *out_server phía server, *out_client phía client */
+static int create_loopback_pair(int *out_server, int *out_client) {
+    int port = 0;
+    int listen_fd = create_loopback_listener(&port);
+    if (listen_fd < 0) {
+        return -1;
+    }
+    int client_fd = connect_loopback(port);
+    if (client_fd < 0) {
+        close(listen_fd);
+        return -1;
+    }
+    // Theo bài giảng mục 2.3: chấp nhận kết nối đến bằng accept()
+    int server_fd = accept(listen_fd, NULL, NULL);
+    close(listen_fd);
+    if (server_fd < 0) {
+        close(client_fd);
+        return -1;
+    }
+    *out_server = server_fd;
+    *out_client = client_fd;
+    return 0;
+}
+
+/* Kiểm tra fd có dữ liệu chờ đọc trong khoảng timeout_ms hay không */
+static int has_pending_data(int fd, int timeout_ms) {
+    // Theo bài giảng mục 3.5: dùng select(), fd_set (FD_ZERO, FD_SET) và struct timeval có timeout
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    return select(fd + 1, &rfds, NULL, NULL, &tv);
+}
+
+/* Đọc một gói ở phía client có timeout: trả 1 nếu đúng loại lệnh và payload bắt đầu bằng prefix */
 static int got_reply(int client_fd, int command_type, const char *prefix) {
     Packet pkt;
-    return recv_packet(client_fd, &pkt) > 0 &&
+    return has_pending_data(client_fd, 2000) > 0 &&
+           recv_packet(client_fd, &pkt) > 0 &&
            pkt.header.command_type == command_type &&
            strncmp(pkt.payload, prefix, strlen(prefix)) == 0;
 }
 
+/* Gọi handle_register với bản sao payload (handler nhận char * không const) */
+static void send_register(int fd, const char *credentials) {
+    char payload[MAX_LEN + 1];
+    snprintf(payload, sizeof(payload), "%s", credentials);
+    handle_register(fd, payload);
+}
+
 /* Gọi handle_login với bản sao payload (handler nhận char * không const) */
-static void login(int fd, const char *credentials) {
+static void send_login(int fd, const char *credentials) {
     char payload[MAX_LEN + 1];
     snprintf(payload, sizeof(payload), "%s", credentials);
     handle_login(fd, payload);
@@ -283,6 +393,187 @@ static void test_register_login_core(void) {
     remove(TEST_USERS_FILE);
 }
 
+/* 4. Kiểm thử handle_register, handle_login, handle_logout qua TCP loopback 127.0.0.1 */
+static void test_handlers_over_loopback(void) {
+    int s1 = -1, c1 = -1;
+    int s2 = -1, c2 = -1;
+
+    remove(TEST_USERS_FILE);
+    auth_set_users_file(TEST_USERS_FILE);
+    session_init_all();
+    team_init_all();
+
+    check("Thiet lap 2 cap socket TCP loopback 127.0.0.1",
+          create_loopback_pair(&s1, &c1) == 0 &&
+          create_loopback_pair(&s2, &c2) == 0);
+    if (s1 < 0 || c1 < 0 || s2 < 0 || c2 < 0) {
+        if (s1 >= 0) close(s1);
+        if (c1 >= 0) close(c1);
+        if (s2 >= 0) close(s2);
+        if (c2 >= 0) close(c2);
+        return;
+    }
+
+    /* 4.1. Gọi handler với fd không hợp lệ hoặc chưa session_open -> không crash, không gửi gói */
+    send_register(-1, "badfd|Pass1234");
+    send_register(MAX_CLIENTS, "badfd|Pass1234");
+    send_register(s1, "unopened|Pass1234");
+    send_login(-1, "alpha|Demo1234");
+    send_login(MAX_CLIENTS, "alpha|Demo1234");
+    send_login(s1, "alpha|Demo1234");
+    handle_logout(-1);
+    handle_logout(MAX_CLIENTS);
+    check("fd khong hop le (-1, MAX_CLIENTS, chua session_open) khong crash va khong gui goi",
+          has_pending_data(c1, 50) == 0);
+
+    session_open(s1);
+    session_open(s2);
+
+    /* 4.2. handle_register: thành công (100), trùng (201), sai định dạng (200), lỗi file (999) */
+    send_register(s1, "alpha|Demo1234");
+    check("handle_register: tai khoan moi (alpha) -> CMD_OK 100 OK|1",
+          got_reply(c1, CMD_OK, "100 OK|1"));
+    send_register(s1, "alpha|Demo1234");
+    check("handle_register: trung username -> CMD_ERROR 201",
+          got_reply(c1, CMD_ERROR, "201"));
+    send_register(s1, "sai_dinh_dang");
+    check("handle_register: sai dinh dang -> CMD_ERROR 200",
+          got_reply(c1, CMD_ERROR, "200"));
+
+    auth_set_users_file("no_such_dir_auth_test/users.txt");
+    send_register(s1, "fileerr|Pass1234");
+    check("handle_register: loi file -> CMD_ERROR 999",
+          got_reply(c1, CMD_ERROR, "999"));
+    auth_set_users_file(TEST_USERS_FILE);
+
+    send_register(s2, "bravo|Demo5678");
+    check("handle_register: tai khoan thu 2 (bravo) -> CMD_OK 100 OK|2",
+          got_reply(c2, CMD_OK, "100 OK|2"));
+
+    /* 4.3. handle_logout khi chưa đăng nhập -> 204 */
+    handle_logout(s1);
+    check("handle_logout: chua dang nhap -> CMD_ERROR 204",
+          got_reply(c1, CMD_ERROR, "204"));
+
+    /* 4.4. handle_login: sai mật khẩu (202), không tồn tại (202), sai định dạng (200), lỗi file (999) */
+    send_login(s1, "alpha|saimatkhau");
+    check("handle_login: sai mat khau -> CMD_ERROR 202",
+          got_reply(c1, CMD_ERROR, "202"));
+    send_login(s1, "khongtontai|Demo1234");
+    check("handle_login: user khong ton tai -> CMD_ERROR 202",
+          got_reply(c1, CMD_ERROR, "202"));
+    send_login(s1, "alpha");
+    check("handle_login: sai dinh dang -> CMD_ERROR 200",
+          got_reply(c1, CMD_ERROR, "200"));
+
+    auth_set_users_file(TEST_USERS_FILE "/sub");
+    send_login(s1, "alpha|Demo1234");
+    check("handle_login: loi doc file (ENOTDIR) -> CMD_ERROR 999",
+          got_reply(c1, CMD_ERROR, "999"));
+    auth_set_users_file(TEST_USERS_FILE);
+
+    check("handle_login that bai giu nguyen trang thai CONNECTED",
+          session_get_state(s1) == STATE_CONNECTED && sessions[s1].is_logged_in == 0);
+
+    /* 4.5. handle_login thành công -> cập nhật đầy đủ session (is_logged_in, user_id, username) */
+    send_login(s1, "alpha|Demo1234");
+    check("handle_login: dung -> CMD_OK 100 OK|1",
+          got_reply(c1, CMD_OK, "100 OK|1"));
+    check("handle_login: cap nhat session (is_logged_in=1, user_id=1, username=alpha, LOBBY)",
+          sessions[s1].is_logged_in == 1 &&
+          sessions[s1].user_id == 1 &&
+          strcmp(sessions[s1].username, "alpha") == 0 &&
+          session_get_state(s1) == STATE_LOBBY);
+
+    /*
+     * Gọi trực tiếp handle_register() khi fd đã đăng nhập:
+     * Lưu ý thiết kế: việc chặn CMD_REGISTER khi đã đăng nhập nằm ở check_auth() (session.c);
+     * bản thân handle_register() chỉ kiểm tra session_is_valid_fd(), tạo tài khoản mới và giữ nguyên phiên hiện tại.
+     */
+    send_register(s1, "charlie|Pass9999");
+    check("handle_register khi da dang nhap: tao tai khoan moi (100 OK|3) va giu nguyen phien alpha",
+          got_reply(c1, CMD_OK, "100 OK|3") &&
+          sessions[s1].is_logged_in == 1 &&
+          strcmp(sessions[s1].username, "alpha") == 0);
+
+    /* 4.6. Đăng nhập lần hai trên cùng kết nối (207) và cùng tài khoản trên kết nối khác (203) */
+    send_login(s1, "alpha|Demo1234");
+    check("handle_login: dang nhap lan 2 tren cung socket -> CMD_ERROR 207",
+          got_reply(c1, CMD_ERROR, "207"));
+
+    send_login(s2, "alpha|Demo1234");
+    check("handle_login: cung tai khoan tren socket khac -> CMD_ERROR 203",
+          got_reply(c2, CMD_ERROR, "203"));
+    check("handle_login: socket bi tu choi van o CONNECTED, phien s1 khong doi",
+          session_get_state(s2) == STATE_CONNECTED &&
+          session_find_by_username("alpha") == s1);
+
+    /* 4.7. handle_logout khi đội đang trong trận -> bị chặn 207 */
+    int tid1 = team_create(s1, "SquadOne");
+    int slot1 = team_find_by_id(tid1);
+    check("Tao doi SquadOne cho alpha truoc khi test logout", tid1 > 0 && slot1 >= 0);
+    if (slot1 >= 0) {
+        teams[slot1].is_in_match = 1;
+        handle_logout(s1);
+        check("handle_logout: dang trong tran (is_in_match=1) -> CMD_ERROR 207 va giu phien",
+              got_reply(c1, CMD_ERROR, "207") && sessions[s1].is_logged_in == 1);
+        teams[slot1].is_in_match = 0;
+    }
+
+    /* 4.8. handle_logout khi là thành viên duy nhất của đội -> giải tán đội và xóa phiên */
+    handle_logout(s1);
+    check("handle_logout: thanh cong khi dang o doi 1 nguoi -> CMD_OK 100 OK",
+          got_reply(c1, CMD_OK, "100 OK"));
+    check("handle_logout: xoa sach phien (CONNECTED) va giai tan doi rong",
+          session_get_state(s1) == STATE_CONNECTED &&
+          sessions[s1].is_logged_in == 0 &&
+          sessions[s1].user_id == 0 &&
+          sessions[s1].username[0] == '\0' &&
+          sessions[s1].team_id == -1 &&
+          team_find_by_id(tid1) == -1);
+
+    /* 4.9. Sau khi s1 đăng xuất, s2 đăng nhập lại được cùng tài khoản alpha */
+    send_login(s2, "alpha|Demo1234");
+    check("handle_login: dang nhap duoc o socket khac sau khi s1 dang xuat",
+          got_reply(c2, CMD_OK, "100 OK|1"));
+
+    /* 4.10. Mất kết nối (session_reset) cũng giải phóng tài khoản để s1 đăng nhập lại */
+    session_reset(s2);
+    session_open(s2);
+    send_login(s1, "alpha|Demo1234");
+    check("handle_login: dang nhap lai duoc sau khi phien cu session_reset",
+          got_reply(c1, CMD_OK, "100 OK|1"));
+
+    /* 4.11. handle_logout của đội trưởng khi đội còn thành viên khác -> chuyển quyền đội trưởng */
+    send_login(s2, "bravo|Demo5678");
+    check("handle_login: bravo dang nhap o s2 -> CMD_OK 100 OK|2",
+          got_reply(c2, CMD_OK, "100 OK|2"));
+    int tid2 = team_create(s1, "SquadTwo");
+    int added = (tid2 > 0) ? team_add_member(tid2, s2) : -1;
+    check("Tao doi SquadTwo (alpha truong, bravo thanh vien)", tid2 > 0 && added == 0);
+
+    handle_logout(s1);
+    check("handle_logout: doi truong alpha dang xuat -> CMD_OK 100 OK",
+          got_reply(c1, CMD_OK, "100 OK"));
+    check("handle_logout: bravo nhan MEMBER_LEFT va LEADER_CHANGED, tro thanh doi truong",
+          got_reply(c2, CMD_NOTIFY, "MEMBER_LEFT|") &&
+          got_reply(c2, CMD_NOTIFY, "LEADER_CHANGED|") &&
+          team_is_leader(tid2, s2) == 1);
+
+    /* 4.12. bravo đăng xuất nốt -> giải tán SquadTwo và về CONNECTED */
+    handle_logout(s2);
+    check("handle_logout: thanh vien cuoi bravo dang xuat -> 100 OK va giai tan doi",
+          got_reply(c2, CMD_OK, "100 OK") &&
+          session_get_state(s2) == STATE_CONNECTED &&
+          team_find_by_id(tid2) == -1);
+
+    close(s1);
+    close(c1);
+    close(s2);
+    close(c2);
+    remove(TEST_USERS_FILE);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE AUTH (TEST AUTH)\n");
@@ -291,79 +582,7 @@ int main(void) {
     test_validation();
     test_storage();
     test_register_login_core();
-
-    remove(TEST_USERS_FILE);
-    auth_set_users_file(TEST_USERS_FILE);
-    session_init_all();
-    team_init_all();
-
-    /* [ngoài bài giảng] socketpair() tạo sẵn cặp socket đã nối: [0] phía server, [1] phía client */
-    int a[2], b[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) < 0 ||
-        socketpair(AF_UNIX, SOCK_STREAM, 0, b) < 0) {
-        perror("socketpair");
-        return 1;
-    }
-    /* Thiếu phản hồi thì recv() báo lỗi sau 2 giây thay vì treo test */
-    struct timeval timeout = {2, 0};
-    setsockopt(a[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(b[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    session_open(a[0]);
-    session_open(b[0]);
-
-    /* 1. Đăng ký */
-    char alpha[] = "alpha|Demo1234";
-    handle_register(a[0], alpha);
-    check("Dang ky tai khoan moi tra 100", got_reply(a[1], CMD_OK, "100 OK|1"));
-    handle_register(a[0], alpha);
-    check("Dang ky trung username tra 201", got_reply(a[1], CMD_ERROR, "201"));
-
-    /* 2. Đăng nhập sai không làm đổi trạng thái */
-    login(a[0], "alpha|saimatkhau");
-    check("Sai mat khau tra 202", got_reply(a[1], CMD_ERROR, "202"));
-    login(a[0], "alpha");
-    check("Sai dinh dang tra 200", got_reply(a[1], CMD_ERROR, "200"));
-    check("Dang nhap that bai van o CONNECTED",
-          session_get_state(a[0]) == STATE_CONNECTED);
-
-    /* 3. Đăng nhập đúng */
-    login(a[0], "alpha|Demo1234");
-    check("Dang nhap dung tra 100", got_reply(a[1], CMD_OK, "100 OK|1"));
-    check("Dang nhap xong chuyen sang LOBBY",
-          session_get_state(a[0]) == STATE_LOBBY);
-    login(a[0], "alpha|Demo1234");
-    check("Dang nhap lai tren cung socket tra 207",
-          got_reply(a[1], CMD_ERROR, "207"));
-
-    /* 4. Chống đăng nhập trùng từ socket khác */
-    login(b[0], "alpha|Demo1234");
-    check("Tai khoan dang online o socket khac tra 203",
-          got_reply(b[1], CMD_ERROR, "203"));
-    check("Socket bi tu choi van o CONNECTED",
-          session_get_state(b[0]) == STATE_CONNECTED);
-    check("Phien dang online khong bi anh huong",
-          session_find_by_username("alpha") == a[0]);
-
-    /* 5. Đăng xuất thì tài khoản được giải phóng */
-    handle_logout(a[0]);
-    check("Dang xuat tra 100", got_reply(a[1], CMD_OK, "100 OK"));
-    check("Dang xuat xong ve CONNECTED",
-          session_get_state(a[0]) == STATE_CONNECTED);
-    login(b[0], "alpha|Demo1234");
-    check("Dang nhap duoc o socket khac sau khi dang xuat",
-          got_reply(b[1], CMD_OK, "100 OK|1"));
-
-    /* 6. Mất kết nối (server gọi session_reset) cũng giải phóng tài khoản */
-    session_reset(b[0]);
-    login(a[0], "alpha|Demo1234");
-    check("Dang nhap lai duoc sau khi phien cu mat ket noi",
-          got_reply(a[1], CMD_OK, "100 OK|1"));
-
-    for (int i = 0; i < 2; i++) {
-        close(a[i]);
-        close(b[i]);
-    }
-    remove(TEST_USERS_FILE);
+    test_handlers_over_loopback();
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_auth: %d PASS, %d FAIL\n", pass_count, fail_count);
