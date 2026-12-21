@@ -38,10 +38,165 @@ static void login(int fd, const char *credentials) {
     handle_login(fd, payload);
 }
 
+/* 1. Kiểm thử auth_validate_username và auth_validate_password */
+static void test_validation(void) {
+    char max_user[USERNAME_MAX + 1];
+    char over_user[USERNAME_MAX + 2];
+    char max_pass[PASSWORD_MAX + 1];
+    char over_pass[PASSWORD_MAX + 2];
+
+    memset(max_user, 'a', USERNAME_MAX);
+    max_user[USERNAME_MAX] = '\0';
+    memset(over_user, 'a', USERNAME_MAX + 1);
+    over_user[USERNAME_MAX + 1] = '\0';
+
+    memset(max_pass, 'p', PASSWORD_MAX);
+    max_pass[PASSWORD_MAX] = '\0';
+    memset(over_pass, 'p', PASSWORD_MAX + 1);
+    over_pass[PASSWORD_MAX + 1] = '\0';
+
+    /* Username hợp lệ và biên */
+    check("validate_username: hop le thuong (alpha_1)", auth_validate_username("alpha_1") == 1);
+    check("validate_username: bien duoi 3 ky tu (abc)", auth_validate_username("abc") == 1);
+    check("validate_username: bien tren 20 ky tu", auth_validate_username(max_user) == 1);
+    check("validate_username: chu hoa thuong so gach duoi", auth_validate_username("A_z09") == 1);
+
+    /* Username không hợp lệ */
+    check("validate_username: NULL -> 0", auth_validate_username(NULL) == 0);
+    check("validate_username: rong -> 0", auth_validate_username("") == 0);
+    check("validate_username: qua ngan 2 ky tu -> 0", auth_validate_username("ab") == 0);
+    check("validate_username: qua dai 21 ky tu -> 0", auth_validate_username(over_user) == 0);
+    check("validate_username: chua dau cach -> 0", auth_validate_username("ab c") == 0);
+    check("validate_username: chua '|' -> 0", auth_validate_username("ab|c") == 0);
+    check("validate_username: chua dau '-' -> 0", auth_validate_username("ab-c") == 0);
+    check("validate_username: chua ky tu dieu khien -> 0", auth_validate_username("ab\nc") == 0);
+    check("validate_username: chua byte ngoai ASCII -> 0", auth_validate_username("\xc3\xa1" "bc") == 0);
+
+    /* Password hợp lệ và biên */
+    check("validate_password: hop le thuong (Pass1234!)", auth_validate_password("Pass1234!") == 1);
+    check("validate_password: bien duoi 4 ky tu (abcd)", auth_validate_password("abcd") == 1);
+    check("validate_password: bien tren 32 ky tu", auth_validate_password(max_pass) == 1);
+
+    /* Password không hợp lệ */
+    check("validate_password: NULL -> 0", auth_validate_password(NULL) == 0);
+    check("validate_password: rong -> 0", auth_validate_password("") == 0);
+    check("validate_password: qua ngan 3 ky tu -> 0", auth_validate_password("abc") == 0);
+    check("validate_password: qua dai 33 ky tu -> 0", auth_validate_password(over_pass) == 0);
+    check("validate_password: chua dau cach -> 0", auth_validate_password("ab cd") == 0);
+    check("validate_password: chua '|' -> 0", auth_validate_password("ab|cd") == 0);
+    check("validate_password: chua tab -> 0", auth_validate_password("ab\tcd") == 0);
+    check("validate_password: chua newline -> 0", auth_validate_password("ab\ncd") == 0);
+    check("validate_password: chua ky tu dieu khien 0x01 -> 0", auth_validate_password("ab\x01" "cd") == 0);
+    check("validate_password: chua byte ngoai ASCII -> 0", auth_validate_password("\xc3\xa1" "bcd") == 0);
+}
+
+/* 2. Kiểm thử auth_set_users_file, auth_find_user, auth_add_user và parse dòng hỏng/CRLF */
+static void test_storage(void) {
+    User u;
+    int id = 0;
+
+    /* Kiểm tra đặt đường dẫn mặc định khi NULL hoặc rỗng, sau đó chuyển sang file test */
+    auth_set_users_file(NULL);
+    auth_set_users_file("");
+    auth_set_users_file(TEST_USERS_FILE);
+    remove(TEST_USERS_FILE);
+
+    /* File chưa tồn tại và tham số NULL */
+    check("auth_find_user(NULL) -> 0", auth_find_user(NULL, &u) == 0);
+    check("auth_find_user khi file chua ton tai -> 0", auth_find_user("alice", &u) == 0);
+    check("auth_add_user(NULL, pass) -> -1", auth_add_user(NULL, "Pass123", &id) == -1);
+    check("auth_add_user(user, NULL) -> -1", auth_add_user("alice", NULL, &id) == -1);
+
+    /* Thêm 2 user liên tiếp -> id 1, 2; thêm user thứ 3 với new_id = NULL */
+    check("auth_add_user #1 thanh cong, id=1",
+          auth_add_user("alice", "Pass1!", &id) == 0 && id == 1);
+    check("auth_add_user #2 thanh cong, id=2",
+          auth_add_user("Bob_2", "Secret2@", &id) == 0 && id == 2);
+    check("auth_add_user #3 voi new_id=NULL thanh cong",
+          auth_add_user("charlie", "Pass3#", NULL) == 0);
+
+    /* Tìm đúng user, out = NULL và phân biệt hoa/thường */
+    memset(&u, 0, sizeof(u));
+    check("auth_find_user tim thay alice dung id/user/pass",
+          auth_find_user("alice", &u) == 1 &&
+          u.user_id == 1 &&
+          strcmp(u.username, "alice") == 0 &&
+          strcmp(u.password, "Pass1!") == 0);
+    check("auth_find_user voi out=NULL van tra 1",
+          auth_find_user("Bob_2", NULL) == 1);
+    check("auth_find_user phan biet hoa/thuong (Alice != alice)",
+          auth_find_user("Alice", &u) == 0);
+    check("auth_find_user phan biet hoa/thuong (bob_2 != Bob_2)",
+          auth_find_user("bob_2", &u) == 0);
+    check("auth_find_user khong ton tai -> 0",
+          auth_find_user("nobody", &u) == 0);
+
+    /* File chứa nhiều loại dòng hỏng, tràn strtol/INT_MAX và dòng hợp lệ kết thúc CRLF */
+    FILE *fp = fopen(TEST_USERS_FILE, "w");
+    check("Tao file test co dong hong va CRLF", fp != NULL);
+    if (fp != NULL) {
+        fprintf(fp, "\n");
+        fprintf(fp, "\r\n");
+        fprintf(fp, "rac\n");
+        fprintf(fp, "|emptyid|Pass123\n");
+        fprintf(fp, "5|thieutruong\n");
+        fprintf(fp, "6|du|truong|nua\n");
+        fprintf(fp, "0|zeroid|Pass123\n");
+        fprintf(fp, "-7|negid|Pass123\n");
+        fprintf(fp, "12abc|badid|Pass123\n");
+        fprintf(fp, "9999999999999999999999999999|overflow|Pass123\n");
+        fprintf(fp, "2147483648|overint|Pass123\n");
+        fprintf(fp, "7||EmptyUserPass\n");
+        fprintf(fp, "8|ten_nguoi_dung_dai_hon_20_ky_tu|Pass123\n");
+        fprintf(fp, "9|empty_pass|\n");
+        fprintf(fp, "10|long_pass|mat_khau_dai_hon_ba_muoi_hai_ky_tu_123456\n");
+        fprintf(fp, "10|crlf_user|CrlfPass!\r\n");
+        fclose(fp);
+    }
+
+    check("Bo qua dong hong: rac/overflow/overint/badid",
+          auth_find_user("overflow", &u) == 0 &&
+          auth_find_user("overint", &u) == 0 &&
+          auth_find_user("badid", &u) == 0 &&
+          auth_find_user("zeroid", &u) == 0 &&
+          auth_find_user("empty_pass", &u) == 0);
+
+    memset(&u, 0, sizeof(u));
+    check("Doc dung dong CRLF (id=10, bo \\r\\n o cuoi password)",
+          auth_find_user("crlf_user", &u) == 1 &&
+          u.user_id == 10 &&
+          strcmp(u.username, "crlf_user") == 0 &&
+          strcmp(u.password, "CrlfPass!") == 0);
+
+    check("auth_add_user tinh max_id bo qua dong hong -> id=11",
+          auth_add_user("after_crlf", "Next1234", &id) == 0 && id == 11);
+
+    /* Đường dẫn không mở được: thư mục không tồn tại (ENOENT khi mở đọc, NULL khi mở ghi) */
+    auth_set_users_file("no_such_dir_auth_test/users.txt");
+    check("auth_find_user thu muc khong ton tai (ENOENT) -> 0",
+          auth_find_user("alice", &u) == 0);
+    check("auth_add_user thu muc khong ton tai -> -1",
+          auth_add_user("alice", "Pass123", &id) == -1);
+
+    /* Đường dẫn gây ENOTDIR (khác ENOENT) vì test_users.txt đang là file thường */
+    auth_set_users_file(TEST_USERS_FILE "/sub");
+    check("auth_find_user loi file khac ENOENT (ENOTDIR) -> -1",
+          auth_find_user("alice", &u) == -1);
+    check("auth_add_user loi mo doc khac ENOENT (ENOTDIR) -> -1",
+          auth_add_user("alice", "Pass123", &id) == -1);
+
+    /* Khôi phục file test sạch cho các phần kiểm thử tiếp theo */
+    auth_set_users_file(TEST_USERS_FILE);
+    remove(TEST_USERS_FILE);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE AUTH (TEST AUTH)\n");
     printf("============================================================\n");
+
+    test_validation();
+    test_storage();
 
     remove(TEST_USERS_FILE);
     auth_set_users_file(TEST_USERS_FILE);
