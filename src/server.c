@@ -53,8 +53,15 @@ typedef struct {
 
 static Client clients[FD_SETSIZE];
 static MatchTimer match_timers[MAX_MATCHES];
+/*
+ * [ngoài bài giảng] Dùng volatile sig_atomic_t cho cờ dừng vì signal handler chỉ nên ghi
+ * một biến nguyên tử an toàn; không gọi hàm nặng (LOG_*, send_packet, close...) trong handler
+ * để tránh deadlock mutex hoặc hành vi không xác định (không async-signal-safe).
+ */
 static volatile sig_atomic_t stop_server;
+static int shutting_down;
 
+// Theo bài giảng mục 3.3: hàm xử lý tín hiệu nhận tham số là mã tín hiệu (signo)
 static void handle_stop_signal(int signal_number) {
     (void)signal_number;
     stop_server = 1;
@@ -68,21 +75,6 @@ static int set_nonblocking(int fd) {
     }
 
     return 0;
-}
-
-static void close_client(int fd) {
-    if (fd < 0 || fd >= FD_SETSIZE || !clients[fd].active) {
-        return;
-    }
-
-    /* Rớt mạng: rời đội kể cả khi đang trong trận để đội không giữ fd đã đóng */
-    team_leave(fd);
-    team_clear_requests(fd);
-    session_reset(fd);
-    close(fd);
-    memset(&clients[fd], 0, sizeof(clients[fd]));
-    printf("Client disconnected: fd=%d\n", fd);
-    fflush(stdout);
 }
 
 static int queue_response(Client *client, int command_type, const char *payload) {
@@ -240,6 +232,74 @@ static void finish_match_if_over(int match_id) {
     if (team_finish_match(match_id, winner) == 0) {
         LOG_INFO("Match #%d ket thuc: team %d gianh chien thang", match_id, winner);
     }
+}
+
+/*
+ * Dọn dẹp trạng thái trận đấu, đội, phiên và đóng socket khi client ngắt kết nối.
+ * Theo bài giảng mục 2.3 & 3.5: khi recv() trả về 0 (bên kia đóng) hoặc -1 (lỗi),
+ * server đóng socket bằng close() và loại client khỏi danh sách theo dõi.
+ */
+static void cleanup_client(int fd) {
+    if (fd < 0 || fd >= FD_SETSIZE || !clients[fd].active) {
+        return;
+    }
+
+    /* Đánh dấu không còn active ngay để send_to_match() không gửi ngược về chính fd đã rớt */
+    clients[fd].active = 0;
+
+    if (!shutting_down) {
+        /* Bước b: Nếu đang trong trận thì đánh dấu tàu chết, thông báo, đồng bộ và kiểm tra kết trận */
+        Spaceship *ship = NULL;
+        Match *m = find_match_by_fd(fd, &ship);
+        if (m != NULL && ship != NULL) {
+            int match_id = m->match_id;
+            const char *username = (sessions[fd].username[0] != '\0')
+                                       ? sessions[fd].username
+                                       : "unknown";
+            char leave_msg[MAX_LEN + 1];
+
+            ship->hp = 0;
+            ship->is_dead = true;
+            LOG_INFO("Match #%d: fd=%d (%s) rot mang giua tran, danh dau tau chet",
+                     match_id, fd, username);
+
+            snprintf(leave_msg, sizeof(leave_msg), "%s da roi tran", username);
+            send_to_match(m, CMD_NOTIFY, leave_msg);
+            /* Gọi trước session_reset() vì lúc này username vẫn còn trong session */
+            broadcast_match_state(match_id);
+            finish_match_if_over(match_id);
+
+            if (find_match_by_id(match_id) != NULL) {
+                /* Đặt owner_fd = -1 để khi OS cấp lại đúng số fd cho client mới không nhận nhầm tàu cũ */
+                ship->owner_fd = -1;
+            }
+        }
+
+        /*
+         * Bước c: Xử lý đội SAU bước b (vì finish_match_if_over đã trả is_in_match về 0 nếu trận kết thúc).
+         * Sau PR #11, team_leave(fd) trong team.c đã cho phép rút khỏi đội cả khi đang is_in_match
+         * (tự chuyển quyền đội trưởng hoặc giải tán đội khi hết thành viên); nếu trả < 0 vẫn ghi LOG_WARN và dọn tiếp.
+         */
+        int team_slot = team_find_by_member_fd(fd);
+        if (team_slot >= 0 && team_leave(fd) < 0) {
+            LOG_WARN("Khong the rut fd=%d khoi doi (team_id=%d), van tiep tuc don dep",
+                     fd, teams[team_slot].team_id);
+        }
+        team_clear_requests(fd);
+    }
+
+    /*
+     * Bước d: Xóa phiên, đóng socket (theo bài giảng mục 2.3: close()) và xóa bộ đệm client.
+     * Theo bài giảng mục 3.5: thông thường phải gọi FD_CLR(fd, &fdset) để gỡ fd khỏi tập select();
+     * nhưng run_server() dựng lại read_fds/write_fds từ clients[].active ở mỗi vòng nên không cần FD_CLR
+     * (nếu có nơi nào giữ fd_set lâu dài giữa các vòng thì bắt buộc phải gọi FD_CLR).
+     */
+    session_reset(fd);
+    close(fd);
+    memset(&clients[fd], 0, sizeof(clients[fd]));
+
+    /* Bước e: Ghi log ngắt kết nối */
+    LOG_INFO("Client disconnected fd=%d", fd);
 }
 
 /* Xử lý CMD_ATTACK: payload dạng "target_username|weapon_code" */
@@ -575,12 +635,11 @@ static int process_packet(Client *client, int fd) {
     command_type = ntohl(wire_header[1]);
 
     if (command_type < CMD_REGISTER || command_type > CMD_ERROR) {
-        fprintf(stderr, "Invalid command from fd=%d: %u\n", fd, command_type);
+        LOG_WARN("Invalid command from fd=%d: %u", fd, command_type);
         return queue_response(client, CMD_ERROR, "200 INVALID FORMAT");
     }
 
-    printf("Received command %u from fd=%d\n", command_type, fd);
-    fflush(stdout);
+    LOG_INFO("Received command %u from fd=%d", command_type, fd);
     if (!check_auth(fd, (int)command_type)) {
         return 0;
     }
@@ -670,6 +729,7 @@ static int read_client(int fd) {
     Client *client = &clients[fd];
     ssize_t bytes_read;
 
+    // Theo bài giảng mục 2.3: recv() trả >0 số byte nhận được, 0 khi bên kia đóng kết nối, -1 khi lỗi
     bytes_read = recv(fd, client->input + client->input_len,
                       client->expected_len - client->input_len, 0);
     if (bytes_read == 0) {
@@ -679,7 +739,7 @@ static int read_client(int fd) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
-        perror("recv");
+        LOG_ERROR("recv failed on fd=%d: %s", fd, strerror(errno));
         return -1;
     }
 
@@ -692,8 +752,7 @@ static int read_client(int fd) {
         memcpy(wire_header, client->input, WIRE_HEADER_SIZE);
         payload_len = ntohl(wire_header[0]);
         if (payload_len > MAX_LEN) {
-            fprintf(stderr, "Invalid payload length from fd=%d: %u\n",
-                    fd, payload_len);
+            LOG_WARN("Invalid payload length from fd=%d: %u", fd, payload_len);
             return -1;
         }
         client->expected_len = WIRE_HEADER_SIZE + payload_len;
@@ -701,7 +760,7 @@ static int read_client(int fd) {
 
     if (client->input_len == client->expected_len) {
         if (process_packet(client, fd) < 0) {
-            fprintf(stderr, "Could not queue response for fd=%d\n", fd);
+            LOG_ERROR("Could not queue response for fd=%d", fd);
             return -1;
         }
         client->input_len = 0;
@@ -713,14 +772,15 @@ static int read_client(int fd) {
 
 static int write_client(int fd) {
     Client *client = &clients[fd];
+    // Theo bài giảng mục 2.3: send() hỗ trợ MSG_NOSIGNAL tránh SIGPIPE và trả -1 khi lỗi
     ssize_t bytes_sent = send(fd, client->output + client->output_sent,
-                              client->output_len - client->output_sent, 0);
+                              client->output_len - client->output_sent, MSG_NOSIGNAL);
 
     if (bytes_sent < 0) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
-        perror("send");
+        LOG_ERROR("send failed on fd=%d: %s", fd, strerror(errno));
         return -1;
     }
     if (bytes_sent == 0) {
@@ -750,7 +810,7 @@ static int create_listener(const char *port) {
 
     result = getaddrinfo(NULL, port, &hints, &addresses);
     if (result != 0) {
-        fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(result));
+        LOG_ERROR("getaddrinfo failed: %s", gai_strerror(result));
         return -1;
     }
 
@@ -763,7 +823,7 @@ static int create_listener(const char *port) {
             continue;
         }
         if (listener >= FD_SETSIZE) {
-            fprintf(stderr, "Listening socket exceeds FD_SETSIZE\n");
+            LOG_ERROR("Listening socket exceeds FD_SETSIZE");
             close(listener);
             listener = -1;
             continue;
@@ -782,7 +842,7 @@ static int create_listener(const char *port) {
 
     freeaddrinfo(addresses);
     if (listener < 0) {
-        perror("Could not create listening socket");
+        LOG_ERROR("Could not create listening socket on port %s", port);
     }
     return listener;
 }
@@ -796,13 +856,13 @@ static void accept_clients(int listener) {
                 continue;
             }
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                perror("accept");
+                LOG_ERROR("accept failed: %s", strerror(errno));
             }
             return;
         }
 
         if (fd >= FD_SETSIZE || set_nonblocking(fd) < 0) {
-            fprintf(stderr, "Rejecting client: descriptor unavailable\n");
+            LOG_WARN("Rejecting client: descriptor unavailable (fd=%d)", fd);
             close(fd);
             continue;
         }
@@ -811,8 +871,7 @@ static void accept_clients(int listener) {
         clients[fd].active = 1;
         clients[fd].expected_len = WIRE_HEADER_SIZE;
         session_open(fd);
-        printf("Client connected: fd=%d\n", fd);
-        fflush(stdout);
+        LOG_INFO("Client connected: fd=%d", fd);
     }
 }
 
@@ -976,7 +1035,7 @@ static void run_server(int listener) {
             if (stop_server || errno == EINTR) {
                 continue;
             }
-            perror("select");
+            LOG_ERROR("select failed: %s", strerror(errno));
             break;
         }
 
@@ -989,13 +1048,14 @@ static void run_server(int listener) {
                 if (!clients[fd].active) {
                     continue;
                 }
+                // Theo bài giảng mục 3.5: khi recv() trả <= 0 (read_client trả -1) thì gọi cleanup_client()
                 if (FD_ISSET(fd, &read_fds) && read_client(fd) < 0) {
-                    close_client(fd);
+                    cleanup_client(fd);
                     continue;
                 }
                 if (clients[fd].active && FD_ISSET(fd, &write_fds) &&
                     write_client(fd) < 0) {
-                    close_client(fd);
+                    cleanup_client(fd);
                 }
             }
         }
@@ -1014,26 +1074,50 @@ static int valid_port(const char *value) {
            port >= 1 && port <= 65535;
 }
 
+/*
+ * Đóng server gọn gàng sau khi vòng lặp chính thoát: gửi thông báo cho mọi client
+ * đang kết nối (best-effort) rồi đóng toàn bộ kết nối mà không phát sinh sự kiện trận/đội.
+ * server.c không cấp phát bộ nhớ bằng malloc() nên không cần free() khi dừng.
+ */
+static void server_shutdown(void) {
+    Packet pkt;
+
+    LOG_INFO("Server dang dong cua");
+    shutting_down = 1;
+
+    packet_set(&pkt, CMD_NOTIFY, "SERVER SHUTDOWN|Server dong cua");
+    for (int fd = 0; fd < FD_SETSIZE; ++fd) {
+        if (clients[fd].active) {
+            /* Best-effort: send_packet() dùng send(..., MSG_NOSIGNAL) (mục 2.3), bỏ qua nếu client đã rớt */
+            (void)send_packet(fd, &pkt);
+        }
+    }
+
+    for (int fd = 0; fd < FD_SETSIZE; ++fd) {
+        if (clients[fd].active) {
+            // Theo bài giảng mục 2.3: shutdown(SHUT_WR) báo hết dữ liệu trước khi close() trong cleanup_client()
+            shutdown(fd, SHUT_WR);
+            cleanup_client(fd);
+        }
+    }
+
+    LOG_INFO("Server da dung");
+}
+
 int main(int argc, char **argv) {
-    struct sigaction action;
     int listener;
 
     if (argc != 2 || !valid_port(argv[1])) {
-        fprintf(stderr, "Usage: %s <port 1-65535>\n", argv[0]);
+        LOG_ERROR("Usage: %s <port 1-65535>", argv[0]);
         return EXIT_FAILURE;
     }
 
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = handle_stop_signal;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, NULL) < 0 ||
-        sigaction(SIGTERM, &action, NULL) < 0) {
-        perror("sigaction");
-        return EXIT_FAILURE;
-    }
-    action.sa_handler = SIG_IGN;
-    if (sigaction(SIGPIPE, &action, NULL) < 0) {
-        perror("sigaction");
+    // Theo bài giảng mục 3.3: dùng signal() đăng ký hàm xử lý tín hiệu dừng server (SIGINT, SIGTERM)
+    // Theo bài giảng mục 2.3: bỏ qua SIGPIPE kết hợp MSG_NOSIGNAL để tránh chấm dứt server khi gửi tới socket đã đóng
+    if (signal(SIGINT, handle_stop_signal) == SIG_ERR ||
+        signal(SIGTERM, handle_stop_signal) == SIG_ERR ||
+        signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        LOG_ERROR("signal registration failed: %s", strerror(errno));
         return EXIT_FAILURE;
     }
 
@@ -1060,16 +1144,12 @@ int main(int argc, char **argv) {
     LOG_WARN("DEBUG_FORCE_MATCH dang bat, khong dung khi nop bai");
 #endif
 
-    printf("Server listening on port %s\n", argv[1]);
-    fflush(stdout);
+    LOG_INFO("Server listening on port %s", argv[1]);
     run_server(listener);
 
+    // Theo bài giảng mục 2.3: đóng socket lắng nghe bằng close() trước khi dọn các client
     close(listener);
-    for (listener = 0; listener < FD_SETSIZE; ++listener) {
-        if (clients[listener].active) {
-            close_client(listener);
-        }
-    }
+    server_shutdown();
 
     return EXIT_SUCCESS;
 }
