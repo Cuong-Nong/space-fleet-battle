@@ -190,6 +190,99 @@ static void test_storage(void) {
     remove(TEST_USERS_FILE);
 }
 
+/* 3. Kiểm thử auth_register_core và auth_login_core */
+static void test_register_login_core(void) {
+    int new_id = 0;
+    User out;
+
+    auth_set_users_file(TEST_USERS_FILE);
+    remove(TEST_USERS_FILE);
+
+    /* auth_register_core: thành công, trùng, khác hoa/thường */
+    check("register_core: dang ky hop le (alice) -> RC_OK, id=1",
+          auth_register_core("alice|Pass1234", &new_id) == RC_OK && new_id == 1);
+    check("register_core: trung username (alice) -> RC_USERNAME_EXISTS",
+          auth_register_core("alice|Other999", &new_id) == RC_USERNAME_EXISTS);
+    check("register_core: khac hoa/thuong (Alice) van tao duoc -> RC_OK, id=2",
+          auth_register_core("Alice|Pass5678", &new_id) == RC_OK && new_id == 2);
+    check("register_core: new_id=NULL van thanh cong -> RC_OK",
+          auth_register_core("bob_99|Pass9999", NULL) == RC_OK);
+
+    /* auth_register_core: payload sai định dạng (split_credentials) */
+    check("register_core: NULL -> RC_INVALID_FORMAT",
+          auth_register_core(NULL, &new_id) == RC_INVALID_FORMAT);
+    check("register_core: rong -> RC_INVALID_FORMAT",
+          auth_register_core("", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: thieu '|' (\"a\") -> RC_INVALID_FORMAT",
+          auth_register_core("a", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: rong password (\"a|\") -> RC_INVALID_FORMAT",
+          auth_register_core("a|", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: rong username (\"|p\") -> RC_INVALID_FORMAT",
+          auth_register_core("|p", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: nhieu hon 1 '|' (\"a|b|c\") -> RC_INVALID_FORMAT",
+          auth_register_core("a|b|c", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: username vuot buffer (>20) -> RC_INVALID_FORMAT",
+          auth_register_core("abcdefghijklmnopqrstu|Pass1234", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: password vuot buffer (>32) -> RC_INVALID_FORMAT",
+          auth_register_core("validu|123456789012345678901234567890123", &new_id) == RC_INVALID_FORMAT);
+
+    /* auth_register_core: tách được nhưng username/password không hợp lệ */
+    check("register_core: username qua ngan (\"ab|Pass1234\") -> RC_INVALID_FORMAT",
+          auth_register_core("ab|Pass1234", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: username ky tu cam (\"ab-cd|Pass1234\") -> RC_INVALID_FORMAT",
+          auth_register_core("ab-cd|Pass1234", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: password qua ngan (\"validu|123\") -> RC_INVALID_FORMAT",
+          auth_register_core("validu|123", &new_id) == RC_INVALID_FORMAT);
+    check("register_core: password chua dau cach -> RC_INVALID_FORMAT",
+          auth_register_core("validu|ab cd", &new_id) == RC_INVALID_FORMAT);
+
+    /* auth_login_core: đúng, khác hoa/thường, out=NULL, sai mật khẩu, không tồn tại */
+    memset(&out, 0, sizeof(out));
+    check("login_core: dang nhap dung (alice) -> RC_OK, dung thong tin",
+          auth_login_core("alice|Pass1234", &out) == RC_OK &&
+          out.user_id == 1 &&
+          strcmp(out.username, "alice") == 0 &&
+          strcmp(out.password, "Pass1234") == 0);
+    memset(&out, 0, sizeof(out));
+    check("login_core: dang nhap dung (Alice) -> RC_OK, id=2",
+          auth_login_core("Alice|Pass5678", &out) == RC_OK && out.user_id == 2);
+    check("login_core: out=NULL van tra RC_OK",
+          auth_login_core("bob_99|Pass9999", NULL) == RC_OK);
+    check("login_core: sai mat khau -> RC_WRONG_CREDENTIALS",
+          auth_login_core("alice|WrongPass", &out) == RC_WRONG_CREDENTIALS);
+    check("login_core: user khong ton tai -> RC_WRONG_CREDENTIALS",
+          auth_login_core("no_such_user|Pass1234", &out) == RC_WRONG_CREDENTIALS);
+    check("login_core: sai hoa/thuong (ALICE) -> RC_WRONG_CREDENTIALS",
+          auth_login_core("ALICE|Pass1234", &out) == RC_WRONG_CREDENTIALS);
+
+    /* auth_login_core: payload sai định dạng */
+    check("login_core: NULL -> RC_INVALID_FORMAT",
+          auth_login_core(NULL, &out) == RC_INVALID_FORMAT);
+    check("login_core: thieu '|' -> RC_INVALID_FORMAT",
+          auth_login_core("alice", &out) == RC_INVALID_FORMAT);
+    check("login_core: rong password -> RC_INVALID_FORMAT",
+          auth_login_core("alice|", &out) == RC_INVALID_FORMAT);
+    check("login_core: rong username -> RC_INVALID_FORMAT",
+          auth_login_core("|Pass1234", &out) == RC_INVALID_FORMAT);
+    check("login_core: nhieu '|' -> RC_INVALID_FORMAT",
+          auth_login_core("alice|Pass|1234", &out) == RC_INVALID_FORMAT);
+
+    /* Lỗi file -> RC_UNKNOWN_ERROR cho cả auth_register_core và auth_login_core */
+    auth_set_users_file("no_such_dir_auth_test/users.txt");
+    check("register_core: loi ghi file (thu muc khong ton tai) -> RC_UNKNOWN_ERROR",
+          auth_register_core("newuser|Pass1234", &new_id) == RC_UNKNOWN_ERROR);
+
+    /* TEST_USERS_FILE đang là file thường nên đường dẫn con gây ENOTDIR (!= ENOENT) */
+    auth_set_users_file(TEST_USERS_FILE "/sub");
+    check("register_core: loi doc file (ENOTDIR) -> RC_UNKNOWN_ERROR",
+          auth_register_core("newuser|Pass1234", &new_id) == RC_UNKNOWN_ERROR);
+    check("login_core: loi doc file (ENOTDIR) -> RC_UNKNOWN_ERROR",
+          auth_login_core("alice|Pass1234", &out) == RC_UNKNOWN_ERROR);
+
+    auth_set_users_file(TEST_USERS_FILE);
+    remove(TEST_USERS_FILE);
+}
+
 int main(void) {
     printf("============================================================\n");
     printf("   KIEM THU MODULE AUTH (TEST AUTH)\n");
@@ -197,6 +290,7 @@ int main(void) {
 
     test_validation();
     test_storage();
+    test_register_login_core();
 
     remove(TEST_USERS_FILE);
     auth_set_users_file(TEST_USERS_FILE);
