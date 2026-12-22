@@ -184,7 +184,13 @@ int main(void) {
     session_reset(-1);
     session_reset(MAX_CLIENTS);
     check("session_reset(-1) va session_reset(MAX_CLIENTS) khong crash", 1);
+    check("session_find_by_user_id(0) == -1", session_find_by_user_id(0) == -1);
+    check("session_find_by_user_id(-5) == -1", session_find_by_user_id(-5) == -1);
     check("session_find_by_username(NULL) == -1", session_find_by_username(NULL) == -1);
+    check("session_get_state(-1) == STATE_CONNECTED",
+          session_get_state(-1) == STATE_CONNECTED);
+    check("session_get_state(MAX_CLIENTS) == STATE_CONNECTED",
+          session_get_state(MAX_CLIENTS) == STATE_CONNECTED);
 
     /* 6. Kiểm thử check_auth qua TCP loopback 127.0.0.1 */
     int port = 0;
@@ -265,6 +271,8 @@ int main(void) {
 
     /* (d) fd không hợp lệ không crash và trả 0 */
     check("(d) check_auth(-1, CMD_LOGIN) == 0", check_auth(-1, CMD_LOGIN) == 0);
+    check("(d) check_auth(MAX_CLIENTS, CMD_LOGIN) == 0",
+          check_auth(MAX_CLIENTS, CMD_LOGIN) == 0);
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_session: %d PASS, %d FAIL\n", pass_count, fail_count);
