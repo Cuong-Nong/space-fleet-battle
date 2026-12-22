@@ -3,12 +3,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+
+static int pass_count = 0;
+static int fail_count = 0;
+
+static void check(const char *name, int condition) {
+    if (condition) {
+        printf("[PASS] %s\n", name);
+        pass_count++;
+    } else {
+        printf("[FAIL] %s\n", name);
+        fail_count++;
+    }
+}
 
 /* Tạo socket lắng nghe trên 127.0.0.1, cổng 0 để OS tự cấp cổng rảnh */
 static int create_listener(int *out_port) {
@@ -435,15 +449,249 @@ static int test_case7(void) {
 }
 
 /* =========================================================================
- * Hàm main chạy toàn bộ 7 ca kiểm thử
+ * Ca 8: packet_set với pkt NULL, payload NULL, và payload dài hơn MAX_LEN
+ * ========================================================================= */
+static int test_case8_packet_set_edges(void) {
+    Packet pkt;
+    char over_buf[MAX_LEN + 64];
+
+    /* pkt == NULL: không crash */
+    packet_set(NULL, CMD_OK, "ignored");
+
+    /* payload == NULL -> payload_len = 0, chuỗi rỗng */
+    memset(&pkt, 0x55, sizeof(pkt));
+    packet_set(&pkt, CMD_NOTIFY, NULL);
+    int ok_null = (pkt.header.command_type == CMD_NOTIFY &&
+                   pkt.header.payload_len == 0 &&
+                   pkt.payload[0] == '\0');
+
+    /* payload dài hơn MAX_LEN -> cắt đúng MAX_LEN byte và kết thúc '\0' */
+    memset(over_buf, 'Z', sizeof(over_buf) - 1);
+    over_buf[sizeof(over_buf) - 1] = '\0';
+    packet_set(&pkt, CMD_NOTIFY, over_buf);
+    int ok_trunc = (pkt.header.command_type == CMD_NOTIFY &&
+                    pkt.header.payload_len == MAX_LEN &&
+                    pkt.payload[MAX_LEN] == '\0' &&
+                    memcmp(pkt.payload, over_buf, MAX_LEN) == 0);
+
+    return ok_null && ok_trunc;
+}
+
+/* =========================================================================
+ * Ca 9: send_packet với pkt NULL, payload_len ngoài [0, MAX_LEN], fd không hợp lệ
+ * ========================================================================= */
+static int test_case9_send_packet_invalid_args(void) {
+    Packet pkt;
+    packet_set(&pkt, CMD_OK, "hello");
+
+    int ok_null = (send_packet(1, NULL) == -1);
+
+    pkt.header.payload_len = -1;
+    int ok_neg = (send_packet(1, &pkt) == -1);
+
+    pkt.header.payload_len = MAX_LEN + 1;
+    int ok_over = (send_packet(1, &pkt) == -1);
+
+    packet_set(&pkt, CMD_OK, "hello");
+    int ok_badfd = (send_packet(-1, &pkt) < 0);
+
+    return ok_null && ok_neg && ok_over && ok_badfd;
+}
+
+/* =========================================================================
+ * Ca 10: send_packet khi bên nhận đã đóng socket (MSG_NOSIGNAL ngăn SIGPIPE)
+ * ========================================================================= */
+static int test_case10_send_packet_closed_peer(void) {
+    int port = 0;
+    int listen_fd = create_listener(&port);
+    if (listen_fd < 0) return 0;
+
+    int send_fd = connect_to_port(port);
+    int recv_fd = (send_fd >= 0) ? accept(listen_fd, NULL, NULL) : -1;
+    close(listen_fd);
+    if (send_fd < 0 || recv_fd < 0) {
+        if (send_fd >= 0) close(send_fd);
+        if (recv_fd >= 0) close(recv_fd);
+        return 0;
+    }
+
+    /* Bên nhận đóng kết nối ngay trước khi bên gửi truyền gói */
+    close(recv_fd);
+    usleep(10000);
+
+    Packet pkt;
+    packet_set(&pkt, CMD_NOTIFY, "payload_to_closed_peer");
+
+    /*
+     * Gửi lặp trên TCP loopback: gói đầu hoặc gói kế tiếp sẽ gặp RST/EPIPE;
+     * cờ MSG_NOSIGNAL trong protocol.c (mục 2.3) ngăn SIGPIPE làm dừng tiến trình và trả < 0.
+     */
+    int got_error = 0;
+    for (int i = 0; i < 16; i++) {
+        if (send_packet(send_fd, &pkt) < 0) {
+            got_error = 1;
+            break;
+        }
+        usleep(5000);
+    }
+
+    close(send_fd);
+    return got_error;
+}
+
+/* =========================================================================
+ * Ca 11: recv_packet với pkt NULL, fd không hợp lệ, đóng giữa payload hoặc ngay sau header
+ * ========================================================================= */
+static void *sender_partial_payload(void *arg) {
+    int port = *(int *)arg;
+    int fd = connect_to_port(port);
+    if (fd < 0) return NULL;
+
+    PacketHeader hdr;
+    hdr.payload_len = htonl(20);
+    hdr.command_type = htonl(CMD_NOTIFY);
+    send(fd, &hdr, sizeof(hdr), 0);
+    /* Chỉ gửi 5/20 byte payload rồi đóng kết nối giữa chừng */
+    send(fd, "12345", 5, 0);
+    close(fd);
+    return NULL;
+}
+
+static void *sender_header_no_payload(void *arg) {
+    int port = *(int *)arg;
+    int fd = connect_to_port(port);
+    if (fd < 0) return NULL;
+
+    PacketHeader hdr;
+    hdr.payload_len = htonl(10);
+    hdr.command_type = htonl(CMD_NOTIFY);
+    send(fd, &hdr, sizeof(hdr), 0);
+    /* Đóng ngay sau header khi chưa gửi byte payload nào */
+    close(fd);
+    return NULL;
+}
+
+static int run_recv_failure_with_sender(void *(*sender_fn)(void *)) {
+    int port = 0;
+    int listen_fd = create_listener(&port);
+    if (listen_fd < 0) return 0;
+
+    pthread_t tid;
+    pthread_create(&tid, NULL, sender_fn, &port);
+
+    int recv_fd = accept(listen_fd, NULL, NULL);
+    close(listen_fd);
+    if (recv_fd < 0) {
+        pthread_join(tid, NULL);
+        return 0;
+    }
+
+    Packet r;
+    int ret = recv_packet(recv_fd, &r);
+    close(recv_fd);
+    pthread_join(tid, NULL);
+    return (ret == -1);
+}
+
+static int test_case11_recv_packet_errors(void) {
+    Packet r;
+    int ok_null = (recv_packet(1, NULL) == -1);
+    int ok_badfd = (recv_packet(-1, &r) == -1);
+    int ok_partial = run_recv_failure_with_sender(sender_partial_payload);
+    int ok_no_payload = run_recv_failure_with_sender(sender_header_no_payload);
+
+    return ok_null && ok_badfd && ok_partial && ok_no_payload;
+}
+
+/* =========================================================================
+ * Ca 12: Nhánh EINTR trong recv_all() bằng SIGUSR1 không bật SA_RESTART
+ * [ngoài bài giảng] Dùng sigaction() không có SA_RESTART và pthread_kill() để
+ * ngắt recv() đang chờ dữ liệu, kiểm chứng recv_all() thử lại đúng khi gặp EINTR.
+ * ========================================================================= */
+static volatile sig_atomic_t eintr_signal_received = 0;
+
+static void handle_test_sigusr1(int sig) {
+    (void)sig;
+    eintr_signal_received = 1;
+}
+
+typedef struct {
+    int recv_fd;
+    int ret;
+    Packet pkt;
+} RecvEintrArg;
+
+static void *receiver_eintr_thread(void *arg) {
+    RecvEintrArg *ctx = (RecvEintrArg *)arg;
+    ctx->ret = recv_packet(ctx->recv_fd, &ctx->pkt);
+    return NULL;
+}
+
+static int test_case12_recv_eintr_retry(void) {
+    struct sigaction sa;
+    struct sigaction old_sa;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_test_sigusr1;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Cố ý không đặt SA_RESTART để recv() trả về EINTR */
+    if (sigaction(SIGUSR1, &sa, &old_sa) < 0) {
+        return 0;
+    }
+
+    int port = 0;
+    int listen_fd = create_listener(&port);
+    if (listen_fd < 0) {
+        sigaction(SIGUSR1, &old_sa, NULL);
+        return 0;
+    }
+
+    int send_fd = connect_to_port(port);
+    int recv_fd = (send_fd >= 0) ? accept(listen_fd, NULL, NULL) : -1;
+    close(listen_fd);
+    if (send_fd < 0 || recv_fd < 0) {
+        if (send_fd >= 0) close(send_fd);
+        if (recv_fd >= 0) close(recv_fd);
+        sigaction(SIGUSR1, &old_sa, NULL);
+        return 0;
+    }
+
+    eintr_signal_received = 0;
+    RecvEintrArg ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.recv_fd = recv_fd;
+
+    pthread_t tid;
+    pthread_create(&tid, NULL, receiver_eintr_thread, &ctx);
+
+    /* Đợi luồng nhận vào recv() rồi gửi SIGUSR1 gây EINTR */
+    usleep(30000);
+    pthread_kill(tid, SIGUSR1);
+    usleep(20000);
+
+    /* Sau khi bị ngắt EINTR và lặp lại, gửi gói hợp lệ để recv_packet() hoàn tất */
+    Packet p;
+    packet_set(&p, CMD_OK, "after_eintr");
+    send_packet(send_fd, &p);
+
+    pthread_join(tid, NULL);
+    close(send_fd);
+    close(recv_fd);
+    sigaction(SIGUSR1, &old_sa, NULL);
+
+    return (eintr_signal_received == 1 &&
+            ctx.ret == 1 &&
+            ctx.pkt.header.command_type == CMD_OK &&
+            strcmp(ctx.pkt.payload, "after_eintr") == 0);
+}
+
+/* =========================================================================
+ * Hàm main chạy toàn bộ 12 ca kiểm thử
  * ========================================================================= */
 int main(void) {
     printf("============================================================\n");
     printf("   KIỂM THỬ GIAO THỨC (PROTOCOL TEST - TCP LOOPBACK)\n");
     printf("============================================================\n");
-
-    int total_tests = 7;
-    int passed_tests = 0;
 
     struct {
         int (*func)(void);
@@ -455,26 +703,22 @@ int main(void) {
         {test_case4, "Ca 4: Payload dai dung MAX_LEN (1024 byte)"},
         {test_case5, "Ca 5: payload_len > MAX_LEN hoac am (phai tra -1)"},
         {test_case6, "Ca 6: Ben gui dong ket noi sau 1 goi du (nhan du roi tra 0)"},
-        {test_case7, "Ca 7: Ben gui dong sau khi gui 5 byte header (phai tra -1)"}
+        {test_case7, "Ca 7: Ben gui dong sau khi gui 5 byte header (phai tra -1)"},
+        {test_case8_packet_set_edges, "Ca 8: packet_set voi pkt NULL, payload NULL, payload > MAX_LEN"},
+        {test_case9_send_packet_invalid_args, "Ca 9: send_packet voi pkt NULL, payload_len ngoai khoang, fd=-1"},
+        {test_case10_send_packet_closed_peer, "Ca 10: send_packet khi peer da dong (MSG_NOSIGNAL ngan SIGPIPE)"},
+        {test_case11_recv_packet_errors, "Ca 11: recv_packet NULL, fd=-1, dong giua payload / sau header"},
+        {test_case12_recv_eintr_retry, "Ca 12: recv_all thu lai khi gap EINTR (SIGUSR1 khong SA_RESTART)"}
     };
 
-    for (int i = 0; i < total_tests; i++) {
-        int res = cases[i].func();
-        if (res) {
-            printf("[PASS] %s\n", cases[i].name);
-            passed_tests++;
-        } else {
-            printf("[FAIL] %s\n", cases[i].name);
-        }
+    size_t total_tests = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < total_tests; i++) {
+        check(cases[i].name, cases[i].func());
     }
 
     printf("============================================================\n");
-    printf("Ket qua: %d/%d ca kiem thu THANH CONG (PASS).\n", passed_tests, total_tests);
+    printf("Tong ket test_protocol: %d PASS, %d FAIL\n", pass_count, fail_count);
     printf("============================================================\n");
 
-    if (passed_tests == total_tests) {
-        return 0;
-    } else {
-        return 1;
-    }
+    return (fail_count > 0) ? 1 : 0;
 }
