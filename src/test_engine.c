@@ -296,6 +296,161 @@ static void test_armor_replace_and_repair(void) {
     report_case("Ca 12: Thay giap & Sua tau", fails_before);
 }
 
+static int write_text_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "w");
+    if (f == NULL) {
+        return -1;
+    }
+    fputs(content, f);
+    fclose(f);
+    return 0;
+}
+
+/* Nap file chi co 1 cau hoi, tha ruong va kiem tra loai ruong + tien thuong */
+static void check_single_question_reward(int match_id, const char *line,
+                                         const char *type_name, int reward) {
+    const char *path = "test_questions_tmp.txt";
+    char label[128];
+    char msg[512];
+
+    snprintf(label, sizeof(label), "Ca 13: ruong %s thuong %d coin", type_name, reward);
+    if (write_text_file(path, line) != 0 || load_questions(path) != 1 ||
+        spawn_random_chest(match_id, msg, sizeof(msg)) != 0) {
+        check(label, 0);
+        return;
+    }
+    Chest *c = get_match_chest(match_id);
+    check(label, c != NULL && strcmp(c->type_name, type_name) == 0 &&
+                 c->reward_coin == reward && c->is_active && !c->is_opened);
+}
+
+// Ca 13: Nap file cau hoi, loai ruong, tra loi sai / dung / mo lai va nguoi khong hop le
+static void test_chest_questions_and_answers(void) {
+    int fails_before = fail_count;
+    const char *path = "test_questions_tmp.txt";
+    char msg[512];
+
+    check("Ca 13: file cau hoi khong ton tai -> -1",
+          load_questions("data/khong_ton_tai.txt") == -1);
+
+    // Dong trong, dong thieu truong va dong CRLF: chi nap 3 cau hop le
+    check("Ca 13: tao file cau hoi tam",
+          write_text_file(path, "\n1|VANG|Cau vang?|Dap An\nthieu-truong|BAC\n"
+                                "2|BAC|Cau bac?|b\r\n3|DONG|Cau dong?|c\n") == 0);
+    check("Ca 13: bo dong trong / thieu truong, nap 3 cau", load_questions(path) == 3);
+
+    int team1300[] = {35};
+    int team1400[] = {45};
+    Match *m = create_match(1300, team1300, 1, 1400, team1400, 1);
+    check("Ca 13: tao tran 1v1", m != NULL);
+    if (m == NULL) {
+        remove(path);
+        report_case("Ca 13: Cau hoi & tra loi ruong kho bau", fails_before);
+        return;
+    }
+    Spaceship *a = ship_of(35);
+    Spaceship *b = ship_of(45);
+
+    check("Ca 13: chua tha ruong -> -2",
+          handle_chest_answer(35, "Dap An", msg, sizeof(msg)) == -2);
+
+    // Theo de: Ruong Dong 100, Bac 500, Vang 2000 coin; loai la tinh nhu Dong
+    check_single_question_reward(m->match_id, "4|DONG|Cau dong?|c\n", "DONG", CHEST_BRONZE);
+    check_single_question_reward(m->match_id, "5|LA|Cau loai la?|d\n", "LA", CHEST_BRONZE);
+    check_single_question_reward(m->match_id, "6|BAC|Cau bac?|b\n", "BAC", CHEST_SILVER);
+    check_single_question_reward(m->match_id, "7|VANG|Cau vang?|Dap An\n", "VANG", CHEST_GOLD);
+
+    check("Ca 13: dap an NULL -> -1", handle_chest_answer(35, NULL, msg, sizeof(msg)) == -1);
+    check("Ca 13: fd khong o tran nao -> -1",
+          handle_chest_answer(96, "Dap An", msg, sizeof(msg)) == -1);
+    check("Ca 13: tra loi sai -> 0, khong cong coin",
+          handle_chest_answer(35, "sai roi", msg, sizeof(msg)) == 0 && a->coin == 0);
+    check("Ca 13: tra loi sai khong dong ruong",
+          get_match_chest(m->match_id)->is_active);
+    // Dap an duoc bo khoang trang dau/cuoi va so sanh khong phan biet hoa thuong
+    check("Ca 13: '  dAP an \\t' mo duoc Ruong Vang",
+          handle_chest_answer(35, "  dAP an \t", msg, sizeof(msg)) == CHEST_GOLD &&
+          a->coin == CHEST_GOLD);
+    check("Ca 13: ban tin mo ruong ghi +2000 Coin", strstr(msg, "+2000 Coin") != NULL);
+    check("Ca 13: ruong da mo -> -2",
+          handle_chest_answer(45, "Dap An", msg, sizeof(msg)) == -2 && b->coin == 0);
+
+    check("Ca 13: tha ruong moi", spawn_random_chest(m->match_id, msg, sizeof(msg)) == 0);
+    b->is_dead = true;
+    check("Ca 13: tau da ha khong mo ruong -> -1",
+          handle_chest_answer(45, "Dap An", msg, sizeof(msg)) == -1 && b->coin == 0);
+
+    check("Ca 13: tha ruong cho tran khong ton tai -> -1",
+          spawn_random_chest(-1, msg, sizeof(msg)) == -1);
+    check("Ca 13: file rong -> 0 cau hoi",
+          write_text_file(path, "") == 0 && load_questions(path) == 0);
+    check("Ca 13: khong co cau hoi thi khong tha ruong -> -1",
+          spawn_random_chest(m->match_id, msg, sizeof(msg)) == -1);
+
+    remove(path);
+    check("Ca 13: nap lai data/questions.txt", load_questions("data/questions.txt") > 0);
+    destroy_match(m->match_id);
+    report_case("Ca 13: Cau hoi & tra loi ruong kho bau", fails_before);
+}
+
+// Ca 14: Tham so tao tran sai, tran 3v3, gioi han MAX_MATCHES va het o ruong
+static void test_match_limits(void) {
+    int fails_before = fail_count;
+    int one[] = {70};
+    int four[] = {71, 72, 73, 74};
+
+    check("Ca 14: doi 1 khong co nguoi -> NULL", create_match(1, one, 0, 2, one, 1) == NULL);
+    check("Ca 14: doi 1 vuot TEAM_SIZE -> NULL", create_match(1, four, 4, 2, one, 1) == NULL);
+    check("Ca 14: doi 2 khong co nguoi -> NULL", create_match(1, one, 1, 2, one, 0) == NULL);
+    check("Ca 14: doi 2 vuot TEAM_SIZE -> NULL", create_match(1, one, 1, 2, four, 4) == NULL);
+
+    init_spaceship(NULL, 1, 1);  // khong duoc crash
+    Spaceship dummy;
+    Spaceship *none = &dummy;
+    check("Ca 14: fd khong o tran nao -> NULL", find_match_by_fd(12345, &none) == NULL && none == NULL);
+    check("Ca 14: match_id khong ton tai -> NULL", find_match_by_id(-1) == NULL);
+    destroy_match(-1);  // khong duoc crash
+
+    Match *made[MAX_MATCHES];
+    int created = 0;
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        int t1[TEAM_SIZE] = {1000 + i * 10, 1001 + i * 10, 1002 + i * 10};
+        int t2[TEAM_SIZE] = {1005 + i * 10, 1006 + i * 10, 1007 + i * 10};
+        made[i] = create_match(5000 + 2 * i, t1, TEAM_SIZE, 5001 + 2 * i, t2, TEAM_SIZE);
+        if (made[i] != NULL) {
+            created++;
+        }
+    }
+    check("Ca 14: tao du MAX_MATCHES tran 3v3", created == MAX_MATCHES);
+    if (created != MAX_MATCHES) {
+        for (int i = 0; i < MAX_MATCHES; i++) {
+            if (made[i] != NULL) destroy_match(made[i]->match_id);
+        }
+        report_case("Ca 14: Gioi han tran dau & o ruong", fails_before);
+        return;
+    }
+    check("Ca 14: tran 3v3 co 6 tau", made[0]->ship_count == MAX_SHIPS_PER_MATCH);
+    check("Ca 14: tran thu MAX_MATCHES + 1 bi tu choi",
+          create_match(9001, one, 1, 9002, one, 1) == NULL);
+
+    // Moi tran dang chay giu mot o ruong; ma tran la khong con o trong
+    int bound = 0;
+    for (int i = 0; i < MAX_MATCHES; i++) {
+        if (get_match_chest(made[i]->match_id) != NULL) {
+            bound++;
+        }
+    }
+    check("Ca 14: moi tran dang chay co o ruong", bound == MAX_MATCHES);
+    check("Ca 14: het o ruong -> NULL", get_match_chest(999999) == NULL);
+    destroy_match(made[0]->match_id);
+    check("Ca 14: o ruong cua tran da huy duoc dung lai", get_match_chest(999999) != NULL);
+
+    for (int i = 1; i < MAX_MATCHES; i++) {
+        destroy_match(made[i]->match_id);
+    }
+    report_case("Ca 14: Gioi han tran dau & o ruong", fails_before);
+}
+
 int main(void) {
     printf("==================================================\n");
     printf(" KIEM THU TOAN BO GAME ENGINE (GIAI DOAN 1 & 2)\n");
@@ -469,6 +624,8 @@ int main(void) {
     test_combat_armor_and_weapons();
     test_shop_limits();
     test_armor_replace_and_repair();
+    test_chest_questions_and_answers();
+    test_match_limits();
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_engine: %d PASS, %d FAIL\n", pass_count, fail_count);
