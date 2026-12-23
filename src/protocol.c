@@ -5,7 +5,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stddef.h>
+#include <limits.h>
 #include <string.h>
+#include <strings.h>
 
 /*
  * Khởi tạo dữ liệu cho một Packet.
@@ -188,4 +190,271 @@ int recv_packet(int fd, Packet *pkt) {
     pkt->payload[pkt->header.payload_len] = '\0';
 
     return 1;
+}
+
+/* ===================== Tầng nội dung (payload parser) ===================== */
+
+/*
+ * Bảng lệnh dùng chung: tên text, cú pháp payload (cho HELP) và chiều gửi.
+ * Thứ tự trùng với thứ tự trong enum CommandType.
+ */
+typedef struct {
+    int cmd;
+    const char *name;
+    const char *usage;
+    int from_client; /* 1: Client -> Server; 0: Server -> Client */
+} CommandInfo;
+
+static const CommandInfo COMMANDS[] = {
+    {CMD_REGISTER,         "REGISTER",         "username|password",                  1},
+    {CMD_LOGIN,            "LOGIN",            "username|password",                  1},
+    {CMD_LOGOUT,           "LOGOUT",           "(rong)",                             1},
+    {CMD_CREATE_TEAM,      "CREATE_TEAM",      "team_name",                          1},
+    {CMD_DELETE_TEAM,      "DELETE_TEAM",      "team_id",                            1},
+    {CMD_LIST_TEAMS,       "LIST_TEAMS",       "(rong)",                             1},
+    {CMD_LIST_MEMBERS,     "LIST_MEMBERS",     "team_id",                            1},
+    {CMD_JOIN_REQUEST,     "JOIN_REQUEST",     "team_id",                            1},
+    {CMD_JOIN_APPROVE,     "JOIN_APPROVE",     "username|1_hoac_0",                  1},
+    {CMD_INVITE,           "INVITE",           "username",                           1},
+    {CMD_INVITE_ACCEPT,    "INVITE_ACCEPT",    "team_id|1_hoac_0",                   1},
+    {CMD_LEAVE_TEAM,       "LEAVE_TEAM",       "(rong)",                             1},
+    {CMD_KICK_MEMBER,      "KICK_MEMBER",      "username",                           1},
+    {CMD_CHALLENGE,        "CHALLENGE",        "target_team_id",                     1},
+    {CMD_CHALLENGE_ACCEPT, "CHALLENGE_ACCEPT", "challenger_team_id|1_hoac_0",        1},
+    {CMD_START_GAME,       "START_GAME",       "(rong)",                             1},
+    {CMD_BROADCAST_CHEST,  "BROADCAST_CHEST",  "",                                   0},
+    {CMD_CHEST_ANSWER,     "CHEST_ANSWER",     "chest_id|dap_an",                    1},
+    {CMD_BUY_ITEM,         "BUY_ITEM",         "item_code (1..6)",                   1},
+    {CMD_ATTACK,           "ATTACK",           "target_username|weapon_code (1..3)", 1},
+    {CMD_REPAIR,           "REPAIR",           "hp_amount (> 0)",                    1},
+    {CMD_STATE_UPDATE,     "STATE_UPDATE",     "",                                   0},
+    {CMD_GAME_OVER,        "GAME_OVER",        "",                                   0},
+    {CMD_NOTIFY,           "NOTIFY",           "",                                   0},
+    {CMD_OK,               "OK",               "",                                   0},
+    {CMD_ERROR,            "ERROR",            "",                                   0},
+};
+
+#define COMMAND_COUNT (sizeof(COMMANDS) / sizeof(COMMANDS[0]))
+
+static const CommandInfo *find_command(int cmd) {
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        if (COMMANDS[i].cmd == cmd) {
+            return &COMMANDS[i];
+        }
+    }
+    return NULL;
+}
+
+const char *protocol_cmd_name(int cmd) {
+    const CommandInfo *info = find_command(cmd);
+    return info ? info->name : NULL;
+}
+
+int protocol_cmd_from_name(const char *name) {
+    if (name == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        // [ngoài bài giảng] strcasecmp() so sánh chuỗi không phân biệt hoa thường (POSIX <strings.h>)
+        if (COMMANDS[i].from_client && strcasecmp(COMMANDS[i].name, name) == 0) {
+            return COMMANDS[i].cmd;
+        }
+    }
+    return -1;
+}
+
+int protocol_is_client_cmd(int cmd) {
+    const CommandInfo *info = find_command(cmd);
+    return info != NULL && info->from_client;
+}
+
+const char *protocol_cmd_usage(int cmd) {
+    const CommandInfo *info = find_command(cmd);
+    return info ? info->usage : "";
+}
+
+int protocol_serialize(Packet *pkt, int cmd, const char *const fields[], int count) {
+    if (pkt == NULL || count < 0 || (count > 0 && fields == NULL)) {
+        return -1;
+    }
+
+    char buf[MAX_LEN + 1];
+    size_t used = 0;
+    for (int i = 0; i < count; i++) {
+        const char *field = fields[i] ? fields[i] : "";
+        size_t len = strlen(field);
+        /* Trường không được chứa dấu phân tách, nếu không bên nhận sẽ tách sai */
+        if (memchr(field, PROTOCOL_SEP, len) != NULL) {
+            return -1;
+        }
+        if (used + len + (i > 0 ? 1u : 0u) > MAX_LEN) {
+            return -1; /* Không cắt cụt âm thầm như packet_set: báo lỗi cho bên gọi */
+        }
+        if (i > 0) {
+            buf[used++] = PROTOCOL_SEP;
+        }
+        memcpy(buf + used, field, len);
+        used += len;
+    }
+    buf[used] = '\0';
+    packet_set(pkt, cmd, buf);
+    return 0;
+}
+
+int protocol_deserialize(const Packet *pkt, char *buf, size_t buf_size,
+                         char *fields[], int max_fields) {
+    if (pkt == NULL || buf == NULL || fields == NULL || max_fields < 1) {
+        return -1;
+    }
+    int32_t len = pkt->header.payload_len;
+    if (len < 0 || len > MAX_LEN || (size_t)len >= buf_size) {
+        return -1;
+    }
+    /* Không tin vào '\0' trong payload: chỉ lấy đúng payload_len byte */
+    memcpy(buf, pkt->payload, (size_t)len);
+    buf[len] = '\0';
+    if (memchr(buf, '\0', (size_t)len) != NULL) {
+        return -1; /* Payload chứa byte 0 giữa chừng: không phải text hợp lệ */
+    }
+
+    int count = 1;
+    fields[0] = buf;
+    for (char *p = buf; *p; p++) {
+        if (*p == PROTOCOL_SEP) {
+            if (count == max_fields) {
+                return -1;
+            }
+            *p = '\0';
+            fields[count++] = p + 1;
+        }
+    }
+    return count;
+}
+
+int protocol_parse_uint(const char *s, int min, int max, int *out) {
+    if (s == NULL || *s == '\0' || min > max) {
+        return 0;
+    }
+    /* Tự đọc từng chữ số để từ chối "-1", "+1", " 1", "1a" và phát hiện tràn số */
+    long long value = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        value = value * 10 + (*p - '0');
+        if (value > INT_MAX) {
+            return 0;
+        }
+    }
+    if (value < min || value > max) {
+        return 0;
+    }
+    if (out != NULL) {
+        *out = (int)value;
+    }
+    return 1;
+}
+
+/* Token: 1..max_len ký tự in được, không có khoảng trắng và không có '|' */
+static int valid_token(const char *s, size_t max_len) {
+    size_t len = strlen(s);
+    if (len == 0 || len > max_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c == 127 || c == PROTOCOL_SEP) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Text tự do: 1..max_len byte, không có ký tự điều khiển và không có '|' (cho phép dấu cách, UTF-8) */
+static int valid_text(const char *s, size_t max_len) {
+    size_t len = strlen(s);
+    if (len == 0 || len > max_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < ' ' || c == 127 || c == PROTOCOL_SEP) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_flag(const char *s) {
+    return strcmp(s, "0") == 0 || strcmp(s, "1") == 0;
+}
+
+int protocol_validate_request(int cmd, const char *payload) {
+    if (payload == NULL || !protocol_is_client_cmd(cmd)) {
+        return 0;
+    }
+
+    Packet pkt;
+    char buf[MAX_LEN + 1];
+    char *f[PROTOCOL_MAX_FIELDS];
+    if (strlen(payload) > MAX_LEN) {
+        return 0;
+    }
+    packet_set(&pkt, cmd, payload);
+    int n = protocol_deserialize(&pkt, buf, sizeof(buf), f, PROTOCOL_MAX_FIELDS);
+    if (n < 0) {
+        return 0;
+    }
+
+    switch (cmd) {
+        case CMD_REGISTER:
+        case CMD_LOGIN:
+            return n == 2 && valid_token(f[0], PROTOCOL_TOKEN_MAX) &&
+                   valid_token(f[1], PROTOCOL_TOKEN_MAX);
+
+        case CMD_LOGOUT:
+        case CMD_LIST_TEAMS:
+        case CMD_LEAVE_TEAM:
+        case CMD_START_GAME:
+            return n == 1 && f[0][0] == '\0';
+
+        case CMD_CREATE_TEAM:
+            return n == 1 && valid_text(f[0], PROTOCOL_TOKEN_MAX);
+
+        case CMD_INVITE:
+        case CMD_KICK_MEMBER:
+            return n == 1 && valid_token(f[0], PROTOCOL_TOKEN_MAX);
+
+        case CMD_DELETE_TEAM:
+        case CMD_LIST_MEMBERS:
+        case CMD_JOIN_REQUEST:
+        case CMD_CHALLENGE:
+            return n == 1 && protocol_parse_uint(f[0], 1, INT_MAX, NULL);
+
+        case CMD_REPAIR:
+            /* Từ chối số âm, số 0 và giá trị tràn int */
+            return n == 1 && protocol_parse_uint(f[0], 1, INT_MAX, NULL);
+
+        case CMD_JOIN_APPROVE:
+            return n == 2 && valid_token(f[0], PROTOCOL_TOKEN_MAX) && is_flag(f[1]);
+
+        case CMD_INVITE_ACCEPT:
+        case CMD_CHALLENGE_ACCEPT:
+            return n == 2 && protocol_parse_uint(f[0], 1, INT_MAX, NULL) && is_flag(f[1]);
+
+        case CMD_CHEST_ANSWER:
+            /* chest_id phải > 0; đáp án là text tự do (có thể có dấu cách) */
+            return n == 2 && protocol_parse_uint(f[0], 1, INT_MAX, NULL) &&
+                   valid_text(f[1], MAX_LEN);
+
+        case CMD_BUY_ITEM:
+            return n == 1 && protocol_parse_uint(f[0], 1, 6, NULL);
+
+        case CMD_ATTACK:
+            return n == 2 && valid_token(f[0], PROTOCOL_TOKEN_MAX) &&
+                   protocol_parse_uint(f[1], 1, 3, NULL);
+
+        default:
+            return 0;
+    }
 }
