@@ -686,7 +686,182 @@ static int test_case12_recv_eintr_retry(void) {
 }
 
 /* =========================================================================
- * Hàm main chạy toàn bộ 12 ca kiểm thử
+ * Ca 13-17: Tầng nội dung (serialize, deserialize, validate)
+ * ========================================================================= */
+static int test_case13_command_table(void) {
+    return strcmp(protocol_cmd_name(CMD_LOGIN), "LOGIN") == 0 &&
+           strcmp(protocol_cmd_name(CMD_ERROR), "ERROR") == 0 &&
+           protocol_cmd_name(0) == NULL && protocol_cmd_name(999) == NULL &&
+           protocol_cmd_from_name("login") == CMD_LOGIN &&
+           protocol_cmd_from_name("Repair") == CMD_REPAIR &&
+           protocol_cmd_from_name("STATE_UPDATE") == -1 && /* chỉ Server gửi */
+           protocol_cmd_from_name("NOPE") == -1 &&
+           protocol_cmd_from_name(NULL) == -1 &&
+           protocol_is_client_cmd(CMD_ATTACK) && !protocol_is_client_cmd(CMD_NOTIFY) &&
+           strcmp(protocol_cmd_usage(CMD_REGISTER), "username|password") == 0 &&
+           strcmp(protocol_cmd_usage(12345), "") == 0;
+}
+
+static int test_case14_serialize(void) {
+    Packet pkt;
+    const char *ok[] = {"alpha", "Demo1234"};
+    const char *bad[] = {"al|pha", "x"};
+    const char *with_null[] = {"7", NULL};
+    char big[MAX_LEN];
+    memset(big, 'a', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0'; /* 1023 byte */
+    const char *too_long[] = {big, "ab"}; /* 1023 + 1 + 2 > MAX_LEN */
+    const char *exact[] = {big};
+
+    int r1 = protocol_serialize(&pkt, CMD_LOGIN, ok, 2) == 0 &&
+             pkt.header.command_type == CMD_LOGIN &&
+             pkt.header.payload_len == 14 && strcmp(pkt.payload, "alpha|Demo1234") == 0;
+    int r2 = protocol_serialize(&pkt, CMD_LOGOUT, NULL, 0) == 0 && pkt.header.payload_len == 0;
+    int r3 = protocol_serialize(&pkt, CMD_CHEST_ANSWER, with_null, 2) == 0 &&
+             strcmp(pkt.payload, "7|") == 0;
+    int r4 = protocol_serialize(&pkt, CMD_LOGIN, bad, 2) == -1;
+    int r5 = protocol_serialize(&pkt, CMD_LOGIN, too_long, 2) == -1;
+    int r6 = protocol_serialize(&pkt, CMD_NOTIFY, exact, 1) == 0 &&
+             pkt.header.payload_len == MAX_LEN - 1;
+    int r7 = protocol_serialize(NULL, CMD_LOGIN, ok, 2) == -1 &&
+             protocol_serialize(&pkt, CMD_LOGIN, NULL, 2) == -1 &&
+             protocol_serialize(&pkt, CMD_LOGIN, ok, -1) == -1;
+    return r1 && r2 && r3 && r4 && r5 && r6 && r7;
+}
+
+static int test_case15_deserialize(void) {
+    Packet pkt;
+    char buf[MAX_LEN + 1];
+    char small[4];
+    char *f[PROTOCOL_MAX_FIELDS];
+
+    packet_set(&pkt, CMD_STATE_UPDATE, "pilot|900|300|1200");
+    int r1 = protocol_deserialize(&pkt, buf, sizeof(buf), f, PROTOCOL_MAX_FIELDS) == 4 &&
+             strcmp(f[0], "pilot") == 0 && strcmp(f[3], "1200") == 0 &&
+             strcmp(pkt.payload, "pilot|900|300|1200") == 0; /* không sửa packet gốc */
+
+    packet_set(&pkt, CMD_LOGOUT, "");
+    int r2 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 1) == 1 && f[0][0] == '\0';
+
+    packet_set(&pkt, CMD_NOTIFY, "a||b|");
+    int r3 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 8) == 4 &&
+             f[1][0] == '\0' && strcmp(f[2], "b") == 0 && f[3][0] == '\0';
+
+    packet_set(&pkt, CMD_NOTIFY, "a|b|c");
+    int r4 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 2) == -1;   /* quá nhiều trường */
+    int r5 = protocol_deserialize(&pkt, small, sizeof(small), f, 8) == -1; /* buf quá nhỏ */
+
+    pkt.header.payload_len = MAX_LEN + 1;
+    int r6 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 8) == -1;
+    pkt.header.payload_len = -1;
+    int r7 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 8) == -1;
+
+    /* Byte 0 giữa payload (gói độc hại) */
+    memcpy(pkt.payload, "ab\0cd", 5);
+    pkt.header.payload_len = 5;
+    int r8 = protocol_deserialize(&pkt, buf, sizeof(buf), f, 8) == -1;
+
+    int r9 = protocol_deserialize(NULL, buf, sizeof(buf), f, 8) == -1 &&
+             protocol_deserialize(&pkt, NULL, sizeof(buf), f, 8) == -1 &&
+             protocol_deserialize(&pkt, buf, sizeof(buf), NULL, 8) == -1 &&
+             protocol_deserialize(&pkt, buf, sizeof(buf), f, 0) == -1;
+    return r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9;
+}
+
+static int test_case16_parse_uint(void) {
+    int v = 0;
+    return protocol_parse_uint("42", 1, 100, &v) && v == 42 &&
+           protocol_parse_uint("2147483647", 1, 2147483647, &v) && v == 2147483647 &&
+           protocol_parse_uint("5", 1, 6, NULL) &&
+           !protocol_parse_uint("0", 1, 100, &v) &&
+           !protocol_parse_uint("-1", 1, 100, &v) &&
+           !protocol_parse_uint("+1", 1, 100, &v) &&
+           !protocol_parse_uint(" 1", 1, 100, &v) &&
+           !protocol_parse_uint("1a", 1, 100, &v) &&
+           !protocol_parse_uint("", 1, 100, &v) &&
+           !protocol_parse_uint(NULL, 1, 100, &v) &&
+           !protocol_parse_uint("2147483648", 1, 2147483647, &v) &&
+           !protocol_parse_uint("99999999999999999999", 1, 2147483647, &v) &&
+           !protocol_parse_uint("7", 1, 6, &v) &&
+           !protocol_parse_uint("3", 5, 1, &v);
+}
+
+static int test_case17_validate_request(void) {
+    char long_name[PROTOCOL_TOKEN_MAX + 8];
+    memset(long_name, 'u', PROTOCOL_TOKEN_MAX + 1);
+    strcpy(long_name + PROTOCOL_TOKEN_MAX + 1, "|pw");
+    char huge[MAX_LEN + 8];
+    memset(huge, '1', sizeof(huge) - 1);
+    huge[sizeof(huge) - 1] = '\0';
+
+    struct { int cmd; const char *payload; int expect; } cases[] = {
+        {CMD_REGISTER, "alpha|Demo1234", 1},
+        {CMD_LOGIN, "alpha|Demo1234", 1},
+        {CMD_LOGIN, "alpha", 0},
+        {CMD_LOGIN, "alpha|", 0},
+        {CMD_LOGIN, "|pw", 0},
+        {CMD_LOGIN, "a|b|c", 0},
+        {CMD_LOGIN, "al pha|pw", 0},
+        {CMD_LOGIN, long_name, 0},
+        {CMD_LOGOUT, "", 1},
+        {CMD_LOGOUT, "x", 0},
+        {CMD_START_GAME, "", 1},
+        {CMD_CREATE_TEAM, "Blue Fleet", 1},
+        {CMD_CREATE_TEAM, "", 0},
+        {CMD_CREATE_TEAM, "Bl|ue", 0},
+        {CMD_CREATE_TEAM, "Bl\tue", 0},
+        {CMD_INVITE, "bravo", 1},
+        {CMD_INVITE, "", 0},
+        {CMD_KICK_MEMBER, "a b", 0},
+        {CMD_JOIN_REQUEST, "1", 1},
+        {CMD_JOIN_REQUEST, "0", 0},
+        {CMD_JOIN_REQUEST, "-1", 0},
+        {CMD_JOIN_REQUEST, "abc", 0},
+        {CMD_DELETE_TEAM, "", 0},
+        {CMD_CHALLENGE, "2", 1},
+        {CMD_JOIN_APPROVE, "bravo|1", 1},
+        {CMD_JOIN_APPROVE, "bravo|2", 0},
+        {CMD_INVITE_ACCEPT, "1|0", 1},
+        {CMD_INVITE_ACCEPT, "x|1", 0},
+        {CMD_CHALLENGE_ACCEPT, "1|1", 1},
+        {CMD_CHALLENGE_ACCEPT, "1", 0},
+        {CMD_REPAIR, "100", 1},
+        {CMD_REPAIR, "0", 0},
+        {CMD_REPAIR, "-50", 0},
+        {CMD_REPAIR, "2147483648", 0},
+        {CMD_REPAIR, "", 0},
+        {CMD_CHEST_ANSWER, "3|Ha Noi", 1},
+        {CMD_CHEST_ANSWER, "0|A", 0},
+        {CMD_CHEST_ANSWER, "-1|A", 0},
+        {CMD_CHEST_ANSWER, "3|", 0},
+        {CMD_CHEST_ANSWER, "3|A|B", 0},
+        {CMD_BUY_ITEM, "6", 1},
+        {CMD_BUY_ITEM, "0", 0},
+        {CMD_BUY_ITEM, "7", 0},
+        {CMD_ATTACK, "foe|2", 1},
+        {CMD_ATTACK, "foe|4", 0},
+        {CMD_ATTACK, "|2", 0},
+        {CMD_ATTACK, "foe", 0},
+        {CMD_REPAIR, huge, 0},                   /* dài hơn MAX_LEN */
+        {CMD_STATE_UPDATE, "pilot|1|1|1", 0},    /* lệnh chỉ Server gửi */
+        {CMD_OK, "", 0},
+        {999, "", 0},
+        {CMD_LOGIN, NULL, 0},
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (protocol_validate_request(cases[i].cmd, cases[i].payload) != cases[i].expect) {
+            printf("  validate sai: cmd=%d payload=\"%.40s\" mong doi %d\n",
+                   cases[i].cmd, cases[i].payload ? cases[i].payload : "(NULL)",
+                   cases[i].expect);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Hàm main chạy toàn bộ 17 ca kiểm thử
  * ========================================================================= */
 int main(void) {
     printf("============================================================\n");
@@ -708,7 +883,12 @@ int main(void) {
         {test_case9_send_packet_invalid_args, "Ca 9: send_packet voi pkt NULL, payload_len ngoai khoang, fd=-1"},
         {test_case10_send_packet_closed_peer, "Ca 10: send_packet khi peer da dong (MSG_NOSIGNAL ngan SIGPIPE)"},
         {test_case11_recv_packet_errors, "Ca 11: recv_packet NULL, fd=-1, dong giua payload / sau header"},
-        {test_case12_recv_eintr_retry, "Ca 12: recv_all thu lai khi gap EINTR (SIGUSR1 khong SA_RESTART)"}
+        {test_case12_recv_eintr_retry, "Ca 12: recv_all thu lai khi gap EINTR (SIGUSR1 khong SA_RESTART)"},
+        {test_case13_command_table, "Ca 13: Bang lenh: ten <-> ma, chieu gui, cu phap"},
+        {test_case14_serialize, "Ca 14: protocol_serialize ghep truong, tu choi '|' va qua MAX_LEN"},
+        {test_case15_deserialize, "Ca 15: protocol_deserialize tach truong, chong tran bo dem"},
+        {test_case16_parse_uint, "Ca 16: protocol_parse_uint tu choi so am, so 0, ky tu thua, tran so"},
+        {test_case17_validate_request, "Ca 17: protocol_validate_request theo tung lenh"}
     };
 
     size_t total_tests = sizeof(cases) / sizeof(cases[0]);

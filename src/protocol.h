@@ -13,6 +13,7 @@
  *     < 0: Lỗi (lỗi socket, payload_len không hợp lệ, hoặc bên kia đóng giữa chừng).
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define MAX_LEN 1024
@@ -104,5 +105,54 @@ int send_packet(int fd, const Packet *pkt);
 
 /* Nhận gói tin từ socket */
 int recv_packet(int fd, Packet *pkt);
+
+/*
+ * ===== Tầng nội dung (payload parser) =====
+ * Theo bài giảng mục 4.3: bản tin có định dạng cố định, các trường phân tách bằng '|'.
+ * Các hàm dưới đây dùng chung cho Client (kiểm tra trước khi gửi) và Server
+ * (kiểm tra trước khi xử lý), để hai phía cùng một cú pháp.
+ */
+#define PROTOCOL_SEP        '|'
+#define PROTOCOL_MAX_FIELDS 16   /* Số trường tối đa trong một payload */
+#define PROTOCOL_TOKEN_MAX  32   /* Độ dài tối đa của tên người dùng / mật khẩu / tên đội */
+
+/* Tên lệnh dạng text (VD "LOGIN") theo mã lệnh; NULL nếu mã không tồn tại */
+const char *protocol_cmd_name(int cmd);
+
+/* Tra mã lệnh Client -> Server theo tên (không phân biệt hoa thường); -1 nếu không có */
+int protocol_cmd_from_name(const char *name);
+
+/* 1 nếu là lệnh Client được phép gửi lên Server, 0 nếu không */
+int protocol_is_client_cmd(int cmd);
+
+/* Mô tả cú pháp payload của lệnh (dùng cho HELP); "" nếu không có */
+const char *protocol_cmd_usage(int cmd);
+
+/*
+ * Serialize: ghép count trường bằng '|' rồi gán vào packet.
+ * Trả 0 nếu thành công; -1 nếu tham số NULL, trường chứa '|' hoặc tổng độ dài > MAX_LEN.
+ */
+int protocol_serialize(Packet *pkt, int cmd, const char *const fields[], int count);
+
+/*
+ * Deserialize: chép payload vào buf rồi tách theo '|', fields[i] trỏ vào buf.
+ * Trả số trường (payload rỗng -> 1 trường rỗng); -1 nếu tham số sai, buf quá nhỏ
+ * hoặc số trường vượt max_fields.
+ */
+int protocol_deserialize(const Packet *pkt, char *buf, size_t buf_size,
+                         char *fields[], int max_fields);
+
+/*
+ * Đọc số nguyên thập phân chặt chẽ trong [min, max]: chỉ gồm chữ số (không dấu +/-,
+ * không khoảng trắng, không ký tự thừa). Trả 1 nếu hợp lệ và ghi vào *out (nếu khác NULL).
+ */
+int protocol_parse_uint(const char *s, int min, int max, int *out);
+
+/*
+ * Kiểm tra cú pháp payload của một lệnh Client -> Server: số trường, độ dài token,
+ * số âm / số 0 ở REPAIR, CHEST_ANSWER, mã vật phẩm, mã vũ khí...
+ * Trả 1 nếu hợp lệ, 0 nếu sai cú pháp hoặc lệnh không phải lệnh Client.
+ */
+int protocol_validate_request(int cmd, const char *payload);
 
 #endif /* PROTOCOL_H */

@@ -6,7 +6,6 @@
 #include <strings.h>
 #include <unistd.h>
 #include <errno.h>
-#include <limits.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <poll.h>
@@ -17,70 +16,10 @@
 #include <arpa/inet.h>
 
 /*
- * Bảng ánh xạ giữa tên lệnh (dạng text) và CommandType.
- * Dùng chung cho cả việc tra từ tên -> mã lệnh (khi gửi)
- * và tra ngược từ mã lệnh -> tên (khi nhận từ server).
+ * Bảng tên lệnh, cú pháp payload và kiểm tra cú pháp nằm trong protocol.c
+ * (protocol_cmd_from_name, protocol_cmd_usage, protocol_validate_request)
+ * để Client và Server dùng chung một quy tắc.
  */
-typedef struct {
-    const char *name;
-    int cmd;
-    const char *payload_fmt; /* Mô tả định dạng payload cho lệnh help */
-    int can_send;            /* 1: Client được phép gõ gửi; 0: Chỉ nhận từ Server */
-} CommandEntry;
-
-static const CommandEntry CMD_TABLE[] = {
-    /* Lệnh Client -> Server */
-    {"REGISTER",         CMD_REGISTER,         "username|password",              1},
-    {"LOGIN",            CMD_LOGIN,            "username|password",              1},
-    {"LOGOUT",           CMD_LOGOUT,           "(rong)",                         1},
-    {"CREATE_TEAM",      CMD_CREATE_TEAM,      "team_name",                      1},
-    {"DELETE_TEAM",      CMD_DELETE_TEAM,      "team_id",                        1},
-    {"LIST_TEAMS",       CMD_LIST_TEAMS,       "(rong)",                         1},
-    {"LIST_MEMBERS",     CMD_LIST_MEMBERS,     "team_id",                        1},
-    {"JOIN_REQUEST",     CMD_JOIN_REQUEST,     "team_id",                        1},
-    {"JOIN_APPROVE",     CMD_JOIN_APPROVE,     "username|1_hoac_0",              1},
-    {"INVITE",           CMD_INVITE,           "username",                       1},
-    {"INVITE_ACCEPT",    CMD_INVITE_ACCEPT,    "team_id|1_hoac_0",               1},
-    {"LEAVE_TEAM",       CMD_LEAVE_TEAM,       "(rong)",                         1},
-    {"KICK_MEMBER",      CMD_KICK_MEMBER,      "username",                       1},
-    {"CHALLENGE",        CMD_CHALLENGE,        "target_team_id",                 1},
-    {"CHALLENGE_ACCEPT", CMD_CHALLENGE_ACCEPT, "challenger_team_id|1_hoac_0",    1},
-    {"START_GAME",       CMD_START_GAME,       "(rong)",                         1},
-    {"CHEST_ANSWER",     CMD_CHEST_ANSWER,     "chest_id|dap_an",                1},
-    {"BUY_ITEM",         CMD_BUY_ITEM,         "item_code (1..6)",               1},
-    {"ATTACK",           CMD_ATTACK,           "target_username|weapon_code (1..3)", 1},
-    {"REPAIR",           CMD_REPAIR,           "hp_amount",                      1},
-
-    /* Lệnh Server -> Client (dùng để tra ngược tên khi hiển thị) */
-    {"BROADCAST_CHEST",  CMD_BROADCAST_CHEST,  "",                               0},
-    {"STATE_UPDATE",     CMD_STATE_UPDATE,     "",                               0},
-    {"GAME_OVER",        CMD_GAME_OVER,        "",                               0},
-    {"NOTIFY",           CMD_NOTIFY,           "",                               0},
-    {"OK",               CMD_OK,               "",                               0},
-    {"ERROR",            CMD_ERROR,            "",                               0}
-};
-
-#define CMD_TABLE_SIZE (sizeof(CMD_TABLE) / sizeof(CMD_TABLE[0]))
-
-/* Tra CommandType theo tên lệnh (không phân biệt hoa thường), trả về -1 nếu không có */
-static int find_cmd_by_name(const char *name) {
-    for (size_t i = 0; i < CMD_TABLE_SIZE; i++) {
-        if (CMD_TABLE[i].can_send && strcasecmp(CMD_TABLE[i].name, name) == 0) {
-            return CMD_TABLE[i].cmd;
-        }
-    }
-    return -1;
-}
-
-/* Tra ngược tên lệnh theo CommandType, trả về NULL nếu không tìm thấy */
-static const char *find_name_by_cmd(int cmd) {
-    for (size_t i = 0; i < CMD_TABLE_SIZE; i++) {
-        if (CMD_TABLE[i].cmd == cmd) {
-            return CMD_TABLE[i].name;
-        }
-    }
-    return NULL;
-}
 
 typedef enum { AUTH, LOBBY, TEAM, MATCH } Screen;
 static Screen screen;
@@ -101,48 +40,15 @@ static int visible(int cmd) {
 
 static void print_help(void) {
     printf("=== %s ===\n", titles[screen]);
-    for (size_t i = 0; i < CMD_TABLE_SIZE; ++i) {
-        const CommandEntry *entry = &CMD_TABLE[i];
-        if (entry->can_send && visible(entry->cmd))
-            printf("  %-18s %s\n", entry->name, entry->payload_fmt);
+    for (int cmd = CMD_REGISTER; cmd <= CMD_ERROR; ++cmd) {
+        if (protocol_is_client_cmd(cmd) && visible(cmd))
+            printf("  %-18s %s\n", protocol_cmd_name(cmd), protocol_cmd_usage(cmd));
     }
     if (screen == MATCH) {
         puts("BUY_ITEM: 1 dan 30mm, 2 laze, 3 nguon laze, 4 ten lua, 5/6 giap");
         puts("ATTACK: 1 phao 30mm, 2 laze, 3 ten lua");
     }
     puts("HELP: xem menu | QUIT: thoat");
-}
-
-static int digits(const char *text, size_t len) {
-    if (!len || len > 10 || strspn(text, "0123456789") != len) return 0;
-    long n = strtol(text, NULL, 10);
-    return n > 0 && n <= INT_MAX;
-}
-
-static int valid_args(int cmd, const char *arg) {
-    const char *sep = strchr(arg, '|');
-    if (sep && (sep == arg || !sep[1] || strchr(sep + 1, '|'))) return 0;
-    const char *value = sep ? sep + 1 : NULL;
-    switch (cmd) {
-        case CMD_REGISTER: case CMD_LOGIN:
-            return sep != NULL;
-        case CMD_CREATE_TEAM: case CMD_KICK_MEMBER: case CMD_INVITE:
-            return *arg && !sep;
-        case CMD_LIST_MEMBERS: case CMD_JOIN_REQUEST: case CMD_DELETE_TEAM:
-        case CMD_CHALLENGE: case CMD_REPAIR:
-            return !sep && digits(arg, strlen(arg));
-        case CMD_JOIN_APPROVE: case CMD_INVITE_ACCEPT: case CMD_CHALLENGE_ACCEPT:
-            return sep && (cmd == CMD_JOIN_APPROVE || digits(arg, sep - arg)) &&
-                   (!strcmp(value, "0") || !strcmp(value, "1"));
-        case CMD_BUY_ITEM:
-            return strlen(arg) == 1 && *arg >= '1' && *arg <= '6';
-        case CMD_ATTACK:
-            return sep && !value[1] && *value >= '1' && *value <= '3';
-        case CMD_CHEST_ANSWER:
-            return sep && digits(arg, sep - arg);
-        default:
-            return !*arg;
-    }
 }
 
 /* OK/ERROR replies carry no request ID. Match them in TCP order. */
@@ -213,16 +119,25 @@ static int connect_to_server(const char *ip, int port) {
 typedef struct {
     int server;
     int events;
+    int status; /* Kết quả recv_packet cuối cùng: 0 server đóng bình thường, -1 lỗi */
 } Receiver;
 
-/* Forward whole packets. Only the main thread touches terminal input or stdout. */
+/*
+ * Luồng recv: nhận liên tục từng gói hoàn chỉnh từ server (phản hồi + broadcast)
+ * rồi chuyển cho luồng chính qua socketpair. Chỉ luồng chính đọc stdin và in ra màn hình,
+ * nên việc nhận không bao giờ chặn dòng lệnh đang gõ.
+ */
 static void *receive_packets(void *arg) {
     Receiver *rx = arg;
     Packet packet = {0};
-    while (recv_packet(rx->server, &packet) > 0) {
-        if (send(rx->events, &packet, sizeof packet, 0) < 0)
+    int ret;
+    while ((ret = recv_packet(rx->server, &packet)) > 0) {
+        if (send(rx->events, &packet, sizeof packet, 0) < 0) {
+            ret = 1; /* Luồng chính đã dừng trước: không phải lỗi mạng */
             break;
+        }
     }
+    rx->status = ret;
     shutdown(rx->events, SHUT_WR);
     return NULL;
 }
@@ -246,29 +161,29 @@ static void submit(char *line) {
     } else if (!strcasecmp(name, "help")) {
         print_help();
     } else {
-        int cmd = find_cmd_by_name(name);
+        int cmd = protocol_cmd_from_name(name);
         if (cmd < 0) {
+            printf("Lenh khong ton tai: %s\n", name);
             print_help();
-            return;
-        }
-        if (!valid_args(cmd, payload)) {
-            for (size_t i = 0; i < CMD_TABLE_SIZE; ++i)
-                if (CMD_TABLE[i].cmd == cmd)
-                    printf("Cu phap: %s %s\n", name, CMD_TABLE[i].payload_fmt);
-            return;
-        }
-        if (pending == QUEUE_SIZE) {
-            puts("Vui long cho phan hoi tu server.");
             return;
         }
         if (strlen(payload) > MAX_LEN) {
             puts("Du lieu qua dai.");
             return;
         }
+        if (!protocol_validate_request(cmd, payload)) {
+            printf("Sai cu phap. Cu phap: %s %s\n", protocol_cmd_name(cmd),
+                   protocol_cmd_usage(cmd));
+            return;
+        }
+        if (pending == QUEUE_SIZE) {
+            puts("Vui long cho phan hoi tu server.");
+            return;
+        }
         Packet packet;
         packet_set(&packet, cmd, payload);
         if (send_packet(server_fd, &packet) < 0) {
-            perror("send_packet");
+            puts("Khong gui duoc lenh: mat ket noi toi server.");
             done = result = 1;
         } else {
             const char *sep = strchr(payload, '|');
@@ -362,7 +277,7 @@ static void show_packet(const Packet *packet) {
         if (!show_state(packet->payload)) puts("STATE_UPDATE khong hop le.");
         return;
     }
-    const char *name = find_name_by_cmd(packet->header.command_type);
+    const char *name = protocol_cmd_name(packet->header.command_type);
     printf("[SERVER] %s %s\n", name ? name : "UNKNOWN", packet->payload);
 }
 
@@ -374,7 +289,8 @@ static int run_client(int sock) {
     }
     server_fd = sock;
     signal(SIGPIPE, SIG_IGN);
-    Receiver rx = {sock, events[1]};
+    Receiver rx = {sock, events[1], 1};
+    int lost = 0;
     pthread_t thread;
     int err = pthread_create(&thread, NULL, receive_packets, &rx);
     if (err) {
@@ -423,7 +339,7 @@ static int run_client(int sock) {
             Packet packet;
             if (tty) printf("\r\033[2K");
             if (recv(events[0], &packet, sizeof packet, 0) <= 0) {
-                puts("Server da dong ket noi.");
+                lost = 1; /* Luồng recv đã dừng: server đóng hoặc lỗi mạng */
                 break;
             }
             show_packet(&packet);
@@ -446,6 +362,15 @@ cleanup:
     pthread_join(thread, NULL);
     close(events[0]);
     close(events[1]);
+    if (lost) {
+        /* In sau khi đã trả terminal về chế độ thường và luồng recv đã kết thúc */
+        if (rx.status == 0) {
+            puts("Server da dong ket noi. Client thoat.");
+        } else {
+            puts("Mat ket noi toi server (loi mang hoac goi tin khong hop le). Client thoat.");
+            result = 1;
+        }
+    }
     return result;
 }
 
