@@ -119,16 +119,25 @@ static int connect_to_server(const char *ip, int port) {
 typedef struct {
     int server;
     int events;
+    int status; /* Kết quả recv_packet cuối cùng: 0 server đóng bình thường, -1 lỗi */
 } Receiver;
 
-/* Forward whole packets. Only the main thread touches terminal input or stdout. */
+/*
+ * Luồng recv: nhận liên tục từng gói hoàn chỉnh từ server (phản hồi + broadcast)
+ * rồi chuyển cho luồng chính qua socketpair. Chỉ luồng chính đọc stdin và in ra màn hình,
+ * nên việc nhận không bao giờ chặn dòng lệnh đang gõ.
+ */
 static void *receive_packets(void *arg) {
     Receiver *rx = arg;
     Packet packet = {0};
-    while (recv_packet(rx->server, &packet) > 0) {
-        if (send(rx->events, &packet, sizeof packet, 0) < 0)
+    int ret;
+    while ((ret = recv_packet(rx->server, &packet)) > 0) {
+        if (send(rx->events, &packet, sizeof packet, 0) < 0) {
+            ret = 1; /* Luồng chính đã dừng trước: không phải lỗi mạng */
             break;
+        }
     }
+    rx->status = ret;
     shutdown(rx->events, SHUT_WR);
     return NULL;
 }
@@ -174,7 +183,7 @@ static void submit(char *line) {
         Packet packet;
         packet_set(&packet, cmd, payload);
         if (send_packet(server_fd, &packet) < 0) {
-            perror("send_packet");
+            puts("Khong gui duoc lenh: mat ket noi toi server.");
             done = result = 1;
         } else {
             const char *sep = strchr(payload, '|');
@@ -280,7 +289,8 @@ static int run_client(int sock) {
     }
     server_fd = sock;
     signal(SIGPIPE, SIG_IGN);
-    Receiver rx = {sock, events[1]};
+    Receiver rx = {sock, events[1], 1};
+    int lost = 0;
     pthread_t thread;
     int err = pthread_create(&thread, NULL, receive_packets, &rx);
     if (err) {
@@ -329,7 +339,7 @@ static int run_client(int sock) {
             Packet packet;
             if (tty) printf("\r\033[2K");
             if (recv(events[0], &packet, sizeof packet, 0) <= 0) {
-                puts("Server da dong ket noi.");
+                lost = 1; /* Luồng recv đã dừng: server đóng hoặc lỗi mạng */
                 break;
             }
             show_packet(&packet);
@@ -352,6 +362,15 @@ cleanup:
     pthread_join(thread, NULL);
     close(events[0]);
     close(events[1]);
+    if (lost) {
+        /* In sau khi đã trả terminal về chế độ thường và luồng recv đã kết thúc */
+        if (rx.status == 0) {
+            puts("Server da dong ket noi. Client thoat.");
+        } else {
+            puts("Mat ket noi toi server (loi mang hoac goi tin khong hop le). Client thoat.");
+            result = 1;
+        }
+    }
     return result;
 }
 
