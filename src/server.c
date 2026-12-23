@@ -656,6 +656,26 @@ static int process_packet(Client *client, int fd) {
     memcpy(payload, client->input + WIRE_HEADER_SIZE, payload_len);
     payload[payload_len] = '\0';
 
+    /*
+     * Kiểm tra cú pháp payload tập trung (protocol_validate_request) trước khi vào handler:
+     * sai số trường, token quá dài, số âm/số 0 ở REPAIR, CHEST_ANSWER... đều trả 200.
+     * Lệnh chỉ Server được gửi (OK, NOTIFY...) vẫn rơi xuống nhánh default như trước.
+     * Với DEBUG_FORCE_MATCH, START_GAME nhận thêm team_id nên bỏ qua bước này.
+     */
+#ifdef DEBUG_FORCE_MATCH
+    int skip_validate = (command_type == CMD_START_GAME);
+#else
+    int skip_validate = 0;
+#endif
+    if (!skip_validate && protocol_is_client_cmd((int)command_type) &&
+        (memchr(payload, '\0', payload_len) != NULL ||
+         !protocol_validate_request((int)command_type, payload))) {
+        reply_to(fd, CMD_ERROR, RC_INVALID_FORMAT, "INVALID FORMAT", NULL);
+        LOG_INFO("fd=%d %s -> 200 (INVALID FORMAT)", fd,
+                 protocol_cmd_name((int)command_type));
+        return 0;
+    }
+
     switch ((int)command_type) {
         case CMD_REGISTER:
             handle_register(fd, payload);
