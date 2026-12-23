@@ -57,11 +57,13 @@ make all
 python3 -B tests/test_client.py
 python3 -B tests/test_2v2.py
 python3 -B tests/test_lobby.py
+python3 -B tests/test_protocol_client.py
 ```
 
 - `make test` chạy các bộ kiểm thử C với log và dữ liệu tạm. `make coverage` xuất các tệp `.gcov` cho các mô-đun dùng chung, không tính hai chương trình chính. Dùng `make clean` để dọn kết quả.
 - `test_client.py` mô phỏng server để kiểm tra thông báo khi đang gõ lệnh, bảng chiến trường, gói sai định dạng, kết thúc trận và mất kết nối. Gói `STATE_UPDATE` cũ chỉ có tên, HP, tổng giáp và coin. Dạng mở rộng đề xuất trong `src/protocol.h` bổ sung giáp thứ hai, vũ khí/đạn và mục tiêu địch. Server phải gửi dạng này để hiển thị đủ thông tin.
 - `test_2v2.py` chạy server thật và bốn client trên bốn terminal giả lập riêng, dùng thư mục tạm. Kịch bản kiểm tra đến khi cả bốn người vào trận.
+- `test_protocol_client.py` (issue [#19](https://github.com/Cuong-Nong/space-fleet-battle/issues/19)) chạy server thật và bốn client CLI cho 3 ca nghiệm thu: 3 client vào một đội (người thứ 4 bị từ chối), lệnh sai cú pháp/thiếu tham số (client chặn trước khi gửi, server trả `200 INVALID FORMAT` khi gửi thẳng), server bị kill đột ngột (mọi client báo mất kết nối và thoát mã 0). Đặc tả bản tin và bảng mã lỗi: [docs/protocol.md](docs/protocol.md).
 - `test_lobby.py` chạy server thật với sáu kết nối đồng thời, kiểm tra đủ 8 thao tác đội, thách đấu và phân quyền trong trận.
 
 ### Kết quả kiểm tra issue #7 trên nền main a0fbc89
