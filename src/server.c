@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -59,6 +60,42 @@ static MatchTimer match_timers[MAX_MATCHES];
  */
 static volatile sig_atomic_t stop_server;
 static int shutting_down;
+
+/*
+ * Theo bài giảng mục 3.4: dùng pthread_mutex_t khởi tạo bằng PTHREAD_MUTEX_INITIALIZER
+ * để bảo vệ vùng tài nguyên chung (đội, rương kho báu, HP/giáp và phiên trận đấu).
+ * Lưu ý trung thực: server hiện chạy một luồng ghép kênh select() nên chưa xảy ra race
+ * condition thật; mutex được thêm để đáp ứng yêu cầu bảo vệ trạng thái chung và sẵn sàng
+ * khi mở rộng thêm worker thread về sau.
+ */
+static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Khóa state_mutex quanh vùng truy cập trạng thái chung.
+ * [ngoài bài giảng] Kiểm tra mã trả về rc != 0 của pthread_mutex_lock() và dùng strerror(rc)
+ * (nhóm hàm pthread trả trực tiếp mã lỗi, không gán errno) để ghi log lỗi từ khóa ERR_LOCK.
+ */
+static int lock_state(void) {
+    // Theo bài giảng mục 3.4: gọi pthread_mutex_lock() trước khi vào vùng găng.
+    int rc = pthread_mutex_lock(&state_mutex);
+    if (rc != 0) {
+        LOG_ERROR("ERR_LOCK pthread_mutex_lock failed: %s", strerror(rc));
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Mở khóa state_mutex ngay sau khi rời vùng truy cập trạng thái chung.
+ * [ngoài bài giảng] Kiểm tra mã trả về rc != 0 của pthread_mutex_unlock() để ghi log ERR_LOCK.
+ */
+static void unlock_state(void) {
+    // Theo bài giảng mục 3.4: gọi pthread_mutex_unlock() ngay khi ra khỏi vùng găng.
+    int rc = pthread_mutex_unlock(&state_mutex);
+    if (rc != 0) {
+        LOG_ERROR("ERR_LOCK pthread_mutex_unlock failed: %s", strerror(rc));
+    }
+}
 
 // Theo bài giảng mục 3.3: hàm xử lý tín hiệu nhận tham số là mã tín hiệu (signo)
 static void handle_stop_signal(int signal_number) {
@@ -277,6 +314,13 @@ static void cleanup_client(int fd) {
         team_clear_requests(fd);
     }
 
+    /* Lưu lại tên người chơi (nếu đã đăng nhập) trước khi session_reset() xóa sạch phiên */
+    char disconnected_user[USERNAME_SESSION_MAX];
+    snprintf(disconnected_user, sizeof(disconnected_user), "%s",
+             (session_is_logged_in(fd) && sessions[fd].username[0] != '\0')
+                 ? sessions[fd].username
+                 : "guest");
+
     /*
      * Bước d: Xóa phiên, đóng socket (theo bài giảng mục 2.3: close()) và xóa bộ đệm client.
      * Theo bài giảng mục 3.5: thông thường phải gọi FD_CLR(fd, &fdset) để gỡ fd khỏi tập select();
@@ -287,8 +331,8 @@ static void cleanup_client(int fd) {
     close(fd);
     memset(&clients[fd], 0, sizeof(clients[fd]));
 
-    /* Bước e: Ghi log ngắt kết nối */
-    LOG_INFO("Client disconnected fd=%d", fd);
+    /* Bước e: Ghi log ngắt kết nối theo từ khóa DISCONNECT (không ghi mật khẩu) */
+    LOG_INFO("DISCONNECT fd=%d user=%s", fd, disconnected_user);
 }
 
 /* Xử lý CMD_ATTACK: payload dạng "target_username|weapon_code" */
@@ -770,7 +814,14 @@ static int read_client(int fd) {
     }
 
     if (client->input_len == client->expected_len) {
-        if (process_packet(client, fd) < 0) {
+        // Theo bài giảng mục 3.4: khóa state_mutex quanh đường vào xử lý gói tin (đội, rương, HP/giáp)
+        // và luôn mở khóa trước khi trả về -1 để tránh khóa lồng khi run_server() gọi cleanup_client().
+        int res = -1;
+        if (lock_state() == 0) {
+            res = process_packet(client, fd);
+            unlock_state();
+        }
+        if (res < 0) {
             LOG_ERROR("Could not queue response for fd=%d", fd);
             return -1;
         }
@@ -837,7 +888,7 @@ static void accept_clients(int listener) {
         clients[fd].active = 1;
         clients[fd].expected_len = WIRE_HEADER_SIZE;
         session_open(fd);
-        LOG_INFO("Client connected: fd=%d", fd);
+        LOG_INFO("CONNECT fd=%d", fd);
     }
 }
 
@@ -1016,17 +1067,29 @@ static void run_server(int listener) {
                 }
                 // Theo bài giảng mục 3.5: khi recv() trả <= 0 (read_client trả -1) thì gọi cleanup_client()
                 if (FD_ISSET(fd, &read_fds) && read_client(fd) < 0) {
-                    cleanup_client(fd);
+                    // Theo bài giảng mục 3.4: khóa state_mutex ở mức vòng lặp quanh cleanup_client().
+                    if (lock_state() == 0) {
+                        cleanup_client(fd);
+                        unlock_state();
+                    }
                     continue;
                 }
                 if (clients[fd].active && FD_ISSET(fd, &write_fds) &&
                     write_client(fd) < 0) {
-                    cleanup_client(fd);
+                    // Theo bài giảng mục 3.4: khóa state_mutex ở mức vòng lặp quanh cleanup_client().
+                    if (lock_state() == 0) {
+                        cleanup_client(fd);
+                        unlock_state();
+                    }
                 }
             }
         }
 
-        tick_matches();
+        // Theo bài giảng mục 3.4: khóa state_mutex ở mức vòng lặp quanh tick_matches() (rương, trạng thái trận).
+        if (lock_state() == 0) {
+            tick_matches();
+            unlock_state();
+        }
     }
 }
 
@@ -1063,7 +1126,11 @@ static void server_shutdown(void) {
         if (clients[fd].active) {
             // Theo bài giảng mục 2.3: shutdown(SHUT_WR) báo hết dữ liệu trước khi close() trong cleanup_client()
             shutdown(fd, SHUT_WR);
-            cleanup_client(fd);
+            // Theo bài giảng mục 3.4: khóa state_mutex quanh cleanup_client() khi dọn kết nối lúc tắt server.
+            if (lock_state() == 0) {
+                cleanup_client(fd);
+                unlock_state();
+            }
         }
     }
 
