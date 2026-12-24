@@ -36,7 +36,6 @@ void* worker_answer_20(void *arg) {
     return NULL;
 }
 
-/* Lay con tro tau theo fd (NULL neu fd khong o trong tran nao) */
 static Spaceship *ship_of(int fd) {
     Spaceship *ship = NULL;
     find_match_by_fd(fd, &ship);
@@ -47,7 +46,6 @@ static void report_case(const char *title, int fails_before) {
     printf("[%s] %s\n", fail_count == fails_before ? "PASS" : "FAIL", title);
 }
 
-// Ca 9: Ma loi cua handle_attack, phat ban ket lieu va tran da ket thuc
 static void test_combat_error_codes(void) {
     int fails_before = fail_count;
     char msg[256];
@@ -80,7 +78,6 @@ static void test_combat_error_codes(void) {
           handle_attack(30, 40, 99, msg, sizeof(msg)) == -4);
     check("Ca 9: cac lan ban loi khong tru dan", a->weapons[0].ammo == 50);
 
-    // Theo de: HP <= 0 thi tau bi ha; HP chan ve 0 chu khong am
     b1->hp = 5;
     check("Ca 9: phat ban ket lieu tra ve 10",
           handle_attack(30, 40, 1, msg, sizeof(msg)) == 10);
@@ -108,7 +105,6 @@ static void test_combat_error_codes(void) {
     report_case("Ca 9: Ma loi tan cong & tau bi ha guc", fails_before);
 }
 
-// Ca 10: Sat thuong qua giap, giap kieu cu, chon vu khi con dan va het ten lua
 static void test_combat_armor_and_weapons(void) {
     int fails_before = fail_count;
     char msg[256];
@@ -123,7 +119,6 @@ static void test_combat_armor_and_weapons(void) {
     Spaceship *a = ship_of(31);
     Spaceship *b = ship_of(42);
 
-    // Theo de: Ten lua 800 vao Giap co ban 500 -> giap ve 0, du 300 tru vao HP
     a->coin = 2000;
     b->coin = 1000;
     check("Ca 10: a mua Ten lua", buy_item(31, ITEM_MISSILE) == 0);
@@ -135,7 +130,6 @@ static void test_combat_armor_and_weapons(void) {
     check("Ca 10: ban tiep khi het ten lua -> -5",
           handle_attack(31, 42, 3, msg, sizeof(msg)) == -5);
 
-    // Giap kieu cu (armor > 0 nhung khong co lop giap nao): tru vao armor truoc
     b->armor_count = 0;
     b->armor = 15;
     check("Ca 10: giap kieu cu hap thu het 10 DMG",
@@ -145,7 +139,6 @@ static void test_combat_armor_and_weapons(void) {
           handle_attack(31, 42, 1, msg, sizeof(msg)) == 10 &&
           b->armor == 0 && b->hp == 695);
 
-    // Hai Phao Laze: khau dau het dan thi dung khau con dan
     a->coin = 2000;
     check("Ca 10: mua Phao Laze thu nhat", buy_item(31, ITEM_LASER_CANNON) == 0);
     check("Ca 10: mua Phao Laze thu hai", buy_item(31, ITEM_LASER_CANNON) == 0);
@@ -155,7 +148,6 @@ static void test_combat_armor_and_weapons(void) {
           handle_attack(31, 42, 2, msg, sizeof(msg)) == 100 &&
           a->weapons[2].ammo == 0 && a->weapons[3].ammo == 2);
 
-    // Khong can ban tin broadcast: truyen NULL van tinh sat thuong binh thuong
     int hp_before = b->hp;
     check("Ca 10: handle_attack voi out_broadcast_msg == NULL",
           handle_attack(31, 42, 1, NULL, 0) == 10 && b->hp == hp_before - 10);
@@ -164,7 +156,6 @@ static void test_combat_armor_and_weapons(void) {
     report_case("Ca 10: Giap, chon vu khi & het ten lua", fails_before);
 }
 
-// Ca 11: Het coin, tran 4 phao / 4 ten lua, nguon Laze va ma vat pham la trong Shop
 static void test_shop_limits(void) {
     int fails_before = fail_count;
     char label[96];
@@ -179,7 +170,6 @@ static void test_shop_limits(void) {
     Spaceship *s = ship_of(32);
     Spaceship *mate = ship_of(33);
 
-    // 0 coin: moi vat pham deu tra -2 va khong thay doi trang bi
     s->coin = 0;
     for (int item = ITEM_AMMO_30MM; item <= ITEM_HEAVY_ARMOR; item++) {
         snprintf(label, sizeof(label), "Ca 11: 0 coin mua vat pham %d -> -2", item);
@@ -188,7 +178,6 @@ static void test_shop_limits(void) {
     check("Ca 11: het coin khong thay doi trang bi",
           s->weapon_count == 1 && s->armor_count == 0 && s->weapons[0].ammo == 50);
 
-    // Vua du coin: thung dan 30mm 100c -> con 0 coin, +50 vien
     s->coin = 100;
     check("Ca 11: du dung 100c mua thung dan 30mm",
           buy_item(32, ITEM_AMMO_30MM) == 0 && s->coin == 0 && s->weapons[0].ammo == 100);
@@ -197,7 +186,6 @@ static void test_shop_limits(void) {
     check("Ca 11: mua Nguon Laze khi chua co Phao Laze -> -3",
           buy_item(32, ITEM_LASER_BATTERY) == -3 && s->coin == 100);
 
-    // Theo de: toi da 4 phao (Phao 30mm mac dinh + 3 Phao Laze)
     s->coin = 4000;
     for (int i = 0; i < 3; i++) {
         snprintf(label, sizeof(label), "Ca 11: mua Phao Laze thu %d", i + 1);
@@ -206,7 +194,6 @@ static void test_shop_limits(void) {
     check("Ca 11: phao thu 5 -> -4, khong tru coin",
           buy_item(32, ITEM_LASER_CANNON) == -4 && s->coin == 1000 && s->weapon_count == 4);
 
-    // Nguon Laze nap vao khau Laze it dan nhat
     s->weapons[1].ammo = 7;
     s->weapons[2].ammo = 0;
     s->weapons[3].ammo = 4;
@@ -215,7 +202,6 @@ static void test_shop_limits(void) {
           buy_item(32, ITEM_LASER_BATTERY) == 0 && s->weapons[1].ammo == 7 &&
           s->weapons[2].ammo == 10 && s->weapons[3].ammo == 4 && s->coin == 0);
 
-    // Theo de: toi da 4 ten lua, gop chung mot o vu khi
     mate->coin = 10000;
     for (int i = 0; i < 4; i++) {
         snprintf(label, sizeof(label), "Ca 11: mua Ten lua thu %d", i + 1);
@@ -239,7 +225,6 @@ static void test_shop_limits(void) {
     report_case("Ca 11: Gioi han Shop & het coin", fails_before);
 }
 
-// Ca 12: Thay lop giap yeu nhat & Sua tau (tran 1000 HP, thieu coin, tau bi ha)
 static void test_armor_replace_and_repair(void) {
     int fails_before = fail_count;
     int team1100[] = {34};
@@ -252,7 +237,6 @@ static void test_armor_replace_and_repair(void) {
     }
     Spaceship *s = ship_of(34);
 
-    // Giap tang cuong 1500 + Giap co ban bi danh con 100 -> Giap tang cuong moi thay lop yeu nhat
     s->coin = 5000;
     check("Ca 12: lap Giap tang cuong", buy_item(34, ITEM_HEAVY_ARMOR) == 0);
     check("Ca 12: lap Giap co ban", buy_item(34, ITEM_BASIC_ARMOR) == 0);
@@ -273,7 +257,6 @@ static void test_armor_replace_and_repair(void) {
     check("Ca 12: day HP thi sua tra 0, khong tru coin",
           repair_ship(34, 100) == 0 && s->hp == 1000 && s->coin == 500);
 
-    // Theo de: 1 Coin = 1 HP, khong vuot max_hp 1000
     s->hp = 900;
     check("Ca 12: xin sua 500 khi thieu 100 HP -> chi sua 100",
           repair_ship(34, 500) == 100 && s->hp == 1000 && s->coin == 400);
@@ -306,7 +289,6 @@ static int write_text_file(const char *path, const char *content) {
     return 0;
 }
 
-/* Nap file chi co 1 cau hoi, tha ruong va kiem tra loai ruong + tien thuong */
 static void check_single_question_reward(int match_id, const char *line,
                                          const char *type_name, int reward) {
     const char *path = "test_questions_tmp.txt";
@@ -324,7 +306,6 @@ static void check_single_question_reward(int match_id, const char *line,
                  c->reward_coin == reward && c->is_active && !c->is_opened);
 }
 
-// Ca 13: Nap file cau hoi, loai ruong, tra loi sai / dung / mo lai va nguoi khong hop le
 static void test_chest_questions_and_answers(void) {
     int fails_before = fail_count;
     const char *path = "test_questions_tmp.txt";
@@ -333,7 +314,6 @@ static void test_chest_questions_and_answers(void) {
     check("Ca 13: file cau hoi khong ton tai -> -1",
           load_questions("data/khong_ton_tai.txt") == -1);
 
-    // Dong trong, dong thieu truong va dong CRLF: chi nap 3 cau hop le
     check("Ca 13: tao file cau hoi tam",
           write_text_file(path, "\n1|VANG|Cau vang?|Dap An\nthieu-truong|BAC\n"
                                 "2|BAC|Cau bac?|b\r\n3|DONG|Cau dong?|c\n") == 0);
@@ -354,7 +334,6 @@ static void test_chest_questions_and_answers(void) {
     check("Ca 13: chua tha ruong -> -2",
           handle_chest_answer(35, "Dap An", msg, sizeof(msg)) == -2);
 
-    // Theo de: Ruong Dong 100, Bac 500, Vang 2000 coin; loai la tinh nhu Dong
     check_single_question_reward(m->match_id, "4|DONG|Cau dong?|c\n", "DONG", CHEST_BRONZE);
     check_single_question_reward(m->match_id, "5|LA|Cau loai la?|d\n", "LA", CHEST_BRONZE);
     check_single_question_reward(m->match_id, "6|BAC|Cau bac?|b\n", "BAC", CHEST_SILVER);
@@ -367,7 +346,6 @@ static void test_chest_questions_and_answers(void) {
           handle_chest_answer(35, "sai roi", msg, sizeof(msg)) == 0 && a->coin == 0);
     check("Ca 13: tra loi sai khong dong ruong",
           get_match_chest(m->match_id)->is_active);
-    // Dap an duoc bo khoang trang dau/cuoi va so sanh khong phan biet hoa thuong
     check("Ca 13: '  dAP an \\t' mo duoc Ruong Vang",
           handle_chest_answer(35, "  dAP an \t", msg, sizeof(msg)) == CHEST_GOLD &&
           a->coin == CHEST_GOLD);
@@ -393,7 +371,6 @@ static void test_chest_questions_and_answers(void) {
     report_case("Ca 13: Cau hoi & tra loi ruong kho bau", fails_before);
 }
 
-// Ca 14: Tham so tao tran sai, tran 3v3, gioi han MAX_MATCHES va het o ruong
 static void test_match_limits(void) {
     int fails_before = fail_count;
     int one[] = {70};
@@ -404,12 +381,12 @@ static void test_match_limits(void) {
     check("Ca 14: doi 2 khong co nguoi -> NULL", create_match(1, one, 1, 2, one, 0) == NULL);
     check("Ca 14: doi 2 vuot TEAM_SIZE -> NULL", create_match(1, one, 1, 2, four, 4) == NULL);
 
-    init_spaceship(NULL, 1, 1);  // khong duoc crash
+    init_spaceship(NULL, 1, 1);
     Spaceship dummy;
     Spaceship *none = &dummy;
     check("Ca 14: fd khong o tran nao -> NULL", find_match_by_fd(12345, &none) == NULL && none == NULL);
     check("Ca 14: match_id khong ton tai -> NULL", find_match_by_id(-1) == NULL);
-    destroy_match(-1);  // khong duoc crash
+    destroy_match(-1);
 
     Match *made[MAX_MATCHES];
     int created = 0;
@@ -433,7 +410,6 @@ static void test_match_limits(void) {
     check("Ca 14: tran thu MAX_MATCHES + 1 bi tu choi",
           create_match(9001, one, 1, 9002, one, 1) == NULL);
 
-    // Moi tran dang chay giu mot o ruong; ma tran la khong con o trong
     int bound = 0;
     for (int i = 0; i < MAX_MATCHES; i++) {
         if (get_match_chest(made[i]->match_id) != NULL) {
@@ -451,12 +427,46 @@ static void test_match_limits(void) {
     report_case("Ca 14: Gioi han tran dau & o ruong", fails_before);
 }
 
+static void test_edge_cases(void) {
+    int fails_before = fail_count;
+    char msg[128] = {0};
+    int team_a[] = {501};
+    int team_b[] = {601};
+    Match *m = create_match(900, team_a, 1, 901, team_b, 1);
+    check("Ca edge: tao tran 1v1", m != NULL);
+    if (m == NULL) {
+        report_case("Ca edge: FD loi, buffer nho & tran ket thuc", fails_before);
+        return;
+    }
+
+    Spaceship *s_b = ship_of(601);
+    check("Ca edge: attacker_fd khong ton tai -> -1",
+          handle_attack(9999, 601, 1, msg, sizeof(msg)) == -1);
+    check("Ca edge: target_fd khong ton tai -> -1",
+          handle_attack(501, 9999, 1, msg, sizeof(msg)) == -1);
+    check("Ca edge: out_broadcast_msg != NULL nhung msg_size == 0",
+          s_b != NULL && handle_attack(501, 601, 1, msg, 0) == 10);
+
+    if (s_b != NULL) {
+        s_b->hp = 0;
+        s_b->is_dead = true;
+    }
+    check("Ca edge: check_game_over tra ve team thang 900",
+          check_game_over(m->match_id) == 900);
+    check("Ca edge: tan cong sau khi tran ket thuc -> -6",
+          handle_attack(501, 601, 1, msg, sizeof(msg)) == -6);
+
+    int mid = m->match_id;
+    destroy_match(mid);
+    check("Ca edge: destroy_match xoa sach match", find_match_by_id(mid) == NULL);
+    report_case("Ca edge: FD loi, buffer nho & tran ket thuc", fails_before);
+}
+
 int main(void) {
     printf("==================================================\n");
     printf(" KIEM THU TOAN BO GAME ENGINE (GIAI DOAN 1 & 2)\n");
     printf("==================================================\n");
 
-    // Ca 1: Khoi tao phong dau 2v2
     int fails_before = fail_count;
     int team1[] = {10, 11};
     int team2[] = {20, 21};
@@ -471,7 +481,6 @@ int main(void) {
     printf("[%s] Ca 1: Khoi tao phong dau 2v2 thanh cong (Match #%d)\n",
            fail_count == fails_before ? "PASS" : "FAIL", m->match_id);
 
-    // Ca 2: Thong so mac dinh khi vao tran
     fails_before = fail_count;
     Spaceship *s10 = NULL, *s11 = NULL, *s20 = NULL, *s21 = NULL;
     check("Ca 2: find_match_by_fd(10, &s10) == m", find_match_by_fd(10, &s10) == m);
@@ -490,38 +499,34 @@ int main(void) {
     printf("[%s] Ca 2: Thong so tau mac dinh (HP=1000, Armor=0, Phao 30mm)\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
-    // Ca 3: Mua vu khi & dan duoc tai Shop
     fails_before = fail_count;
     s10->coin = 3500;
     check("Ca 3: buy_item(10, ITEM_AMMO_30MM) == 0",
-          buy_item(10, ITEM_AMMO_30MM) == 0);      // Theo de: 100c/thung 50 vien -> 100 vien 30mm
+          buy_item(10, ITEM_AMMO_30MM) == 0);
     check("Ca 3: buy_item(10, ITEM_LASER_CANNON) == 0",
-          buy_item(10, ITEM_LASER_CANNON) == 0);   // Theo de: Phao Laze 1000c, Dam=100 (chua co nguon)
+          buy_item(10, ITEM_LASER_CANNON) == 0);
     check("Ca 3: buy_item(10, ITEM_LASER_BATTERY) == 0",
-          buy_item(10, ITEM_LASER_BATTERY) == 0);  // Theo de: Bo nguon Laze 100c cho 10 lan ban
+          buy_item(10, ITEM_LASER_BATTERY) == 0);
     check("Ca 3: buy_item(10, ITEM_MISSILE) == 0",
-          buy_item(10, ITEM_MISSILE) == 0);        // Theo de: Ten lua 2000c, Dam=800 (1 qua)
+          buy_item(10, ITEM_MISSILE) == 0);
     check("Ca 3: s10->coin == 300 && s10->weapon_count == 3",
           s10->coin == 300 && s10->weapon_count == 3);
     printf("[%s] Ca 3: Mua Dan 30mm, Phao Laze, Nguon Laze, Ten lua thanh cong\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
-    // Ca 4: Mua giap & kiem tra gioi han 2 slot giap
     fails_before = fail_count;
     s20->coin = 5000;
     check("Ca 4: buy_item(20, ITEM_BASIC_ARMOR) == 0",
-          buy_item(20, ITEM_BASIC_ARMOR) == 0);    // Theo de: Giap co ban 1000c, Armor 500
+          buy_item(20, ITEM_BASIC_ARMOR) == 0);
     check("Ca 4: buy_item(20, ITEM_HEAVY_ARMOR) == 0",
-          buy_item(20, ITEM_HEAVY_ARMOR) == 0);    // Theo de: Giap tang cuong 2000c, Armor 1500
+          buy_item(20, ITEM_HEAVY_ARMOR) == 0);
     check("Ca 4: buy_item(20, ITEM_BASIC_ARMOR) == -5",
-          buy_item(20, ITEM_BASIC_ARMOR) == -5);   // Day 2 slot giap (500 & 1500), giap co ban 500 khong thay the duoc
-    // Theo de: tong 2 lop giap = 500 + 1500 = 2000 Armor; con lai 5000 - 1000 - 2000 = 2000 Coin
+          buy_item(20, ITEM_BASIC_ARMOR) == -5);
     check("Ca 4: s20->armor == 2000 && s20->coin == 2000",
           s20->armor == 2000 && s20->coin == 2000);
     printf("[%s] Ca 4: Mua Giap & chan vuot qua 2 slot giap thanh cong\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
-    // Ca 5: Nap cau hoi & Test Race Condition mo ruong da luong
     fails_before = fail_count;
     check("Ca 5: load_questions(\"data/questions.txt\") > 0",
           load_questions("data/questions.txt") > 0);
@@ -582,7 +587,6 @@ int main(void) {
     check("Ca 6: handle_attack(10, 20, 2) == 100",
           handle_attack(10, 20, 2, broadcast, sizeof(broadcast)) == 100);
     check("Ca 6: s20->hp == 900", s20->hp == 900);
-    // Theo de: Sua tau 1 Coin/1 HP -> sua 100 HP ton 100 Coin
     int coin_pre_repair = s20->coin;
     check("Ca 6: repair_ship(20, 100) == 100", repair_ship(20, 100) == 100);
     check("Ca 6: s20->hp == 1000 && s20->coin == coin_pre_repair - 100",
@@ -590,7 +594,6 @@ int main(void) {
     printf("[%s] Ca 6: Ban tru Armor -> HP & Sua tau (1 Coin = 1 HP) chinh xac\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
-    // Ca 7: Chan ban dong doi & Bao loi het dan
     fails_before = fail_count;
     check("Ca 7: handle_attack(10, 11, 1) == -2 (ban dong doi)",
           handle_attack(10, 11, 1, broadcast, sizeof(broadcast)) == -2);
@@ -600,7 +603,6 @@ int main(void) {
     printf("[%s] Ca 7: Chan ban dong doi & Kiem tra het dan chinh xac\n",
            fail_count == fails_before ? "PASS" : "FAIL");
 
-    // Ca 8: Tieu diet het Team 200 -> Xac dinh Team 100 thang & Don dep Match
     fails_before = fail_count;
     s20->hp = 10;
     s21->hp = 10;
@@ -626,6 +628,7 @@ int main(void) {
     test_armor_replace_and_repair();
     test_chest_questions_and_answers();
     test_match_limits();
+    test_edge_cases();
 
     printf("------------------------------------------------------------\n");
     printf("Tong ket test_engine: %d PASS, %d FAIL\n", pass_count, fail_count);
