@@ -6,6 +6,7 @@
 static Weapon* find_ship_weapon_with_ammo(Spaceship *ship, int weapon_id, int *has_weapon_type) {
     Weapon *fallback = NULL;
     if (has_weapon_type) *has_weapon_type = 0;
+    if (!ship || ship->weapon_count <= 0) return NULL;
 
     for (int i = 0; i < ship->weapon_count; i++) {
         if (ship->weapons[i].id == weapon_id) {
@@ -22,6 +23,8 @@ static Weapon* find_ship_weapon_with_ammo(Spaceship *ship, int weapon_id, int *h
 }
 
 static int get_match_winner_silent(const Match *m) {
+    if (!m) return -1;
+
     int team1_alive = 0;
     int team2_alive = 0;
 
@@ -42,7 +45,7 @@ int check_game_over(int match_id) {
     if (!m) return -1;
 
     int winner = get_match_winner_silent(m);
-    if (winner != 0) {
+    if (winner > 0) {
         LOG_INFO("[Match #%d] Ket thuc! Team %d gianh chien thang!", match_id, winner);
     }
     return winner;
@@ -58,13 +61,14 @@ int handle_attack(int attacker_fd, int target_fd, int weapon_id,
     if (!m1 || !m2 || m1 != m2 || !attacker || !target) {
         return -1;
     }
-    if (get_match_winner_silent(m1) != 0) {
+
+    if (get_match_winner_silent(m1) > 0) {
         return -6;
     }
     if (attacker->team_id == target->team_id) {
         return -2;
     }
-    if (attacker->is_dead || target->is_dead) {
+    if (attacker->is_dead || target->is_dead || attacker->hp <= 0 || target->hp <= 0) {
         return -3;
     }
 
@@ -82,30 +86,25 @@ int handle_attack(int attacker_fd, int target_fd, int weapon_id,
     int remaining_dam = dam;
 
     if (target->armor_count > 0) {
-        for (int i = 0; i < target->armor_count && remaining_dam > 0; i++) {
-            if (target->armors[i].armor_points > 0) {
-                if (target->armors[i].armor_points >= remaining_dam) {
-                    target->armors[i].armor_points -= remaining_dam;
-                    remaining_dam = 0;
-                } else {
-                    remaining_dam -= target->armors[i].armor_points;
-                    target->armors[i].armor_points = 0;
-                }
-            }
-        }
         int total_armor = 0;
         for (int i = 0; i < target->armor_count; i++) {
+            if (target->armors[i].armor_points > 0 && remaining_dam > 0) {
+                int absorbed = (target->armors[i].armor_points >= remaining_dam)
+                                   ? remaining_dam
+                                   : target->armors[i].armor_points;
+                target->armors[i].armor_points -= absorbed;
+                remaining_dam -= absorbed;
+            }
+            if (target->armors[i].armor_points < 0) {
+                target->armors[i].armor_points = 0;
+            }
             total_armor += target->armors[i].armor_points;
         }
         target->armor = total_armor;
     } else if (target->armor > 0) {
-        if (target->armor >= remaining_dam) {
-            target->armor -= remaining_dam;
-            remaining_dam = 0;
-        } else {
-            remaining_dam -= target->armor;
-            target->armor = 0;
-        }
+        int absorbed = (target->armor >= remaining_dam) ? remaining_dam : target->armor;
+        target->armor -= absorbed;
+        remaining_dam -= absorbed;
     }
 
     if (remaining_dam > 0) {
