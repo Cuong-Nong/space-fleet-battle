@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "server_net.h"
 #include "auth.h"
 #include "session.h"
 #include "team.h"
@@ -10,9 +11,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <netdb.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -65,16 +64,6 @@ static int shutting_down;
 static void handle_stop_signal(int signal_number) {
     (void)signal_number;
     stop_server = 1;
-}
-
-static int set_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return -1;
-    }
-
-    return 0;
 }
 
 static int queue_response(Client *client, int command_type, const char *payload) {
@@ -816,75 +805,11 @@ static int write_client(int fd) {
     return 0;
 }
 
-static int create_listener(const char *port) {
-    struct addrinfo hints;
-    struct addrinfo *addresses;
-    struct addrinfo *address;
-    int listener = -1;
-    int result;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-
-    result = getaddrinfo(NULL, port, &hints, &addresses);
-    if (result != 0) {
-        LOG_ERROR("getaddrinfo failed: %s", gai_strerror(result));
-        return -1;
-    }
-
-    for (address = addresses; address != NULL; address = address->ai_next) {
-        int reuse_address = 1;
-
-        listener = socket(address->ai_family, address->ai_socktype,
-                          address->ai_protocol);
-        if (listener < 0) {
-            continue;
-        }
-        if (listener >= FD_SETSIZE) {
-            LOG_ERROR("Listening socket exceeds FD_SETSIZE");
-            close(listener);
-            listener = -1;
-            continue;
-        }
-        if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse_address,
-                       sizeof(reuse_address)) < 0 ||
-            set_nonblocking(listener) < 0 ||
-            bind(listener, address->ai_addr, address->ai_addrlen) < 0 ||
-            listen(listener, SOMAXCONN) < 0) {
-            close(listener);
-            listener = -1;
-            continue;
-        }
-        break;
-    }
-
-    freeaddrinfo(addresses);
-    if (listener < 0) {
-        LOG_ERROR("Could not create listening socket on port %s", port);
-    }
-    return listener;
-}
-
 static void accept_clients(int listener) {
     for (;;) {
-        int fd = accept(listener, NULL, NULL);
-
+        int fd = server_net_accept_client(listener);
         if (fd < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                LOG_ERROR("accept failed: %s", strerror(errno));
-            }
             return;
-        }
-
-        if (fd >= FD_SETSIZE || set_nonblocking(fd) < 0) {
-            LOG_WARN("Rejecting client: descriptor unavailable (fd=%d)", fd);
-            close(fd);
-            continue;
         }
 
         memset(&clients[fd], 0, sizeof(clients[fd]));
@@ -1141,7 +1066,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    listener = create_listener(argv[1]);
+    listener = server_net_create_listener(argv[1]);
     if (listener < 0) {
         return EXIT_FAILURE;
     }

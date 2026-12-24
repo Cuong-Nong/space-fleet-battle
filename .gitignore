@@ -11,6 +11,7 @@ test_session
 test_team
 test_engine
 test_auth
+test_server_net
 
 # Log files
 logs/*.log
