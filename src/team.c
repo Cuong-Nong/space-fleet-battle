@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 Team teams[MAX_TEAMS];
 
@@ -82,6 +83,28 @@ static void send_response(int fd, int command_type, const char *payload) {
     Packet pkt;
     packet_set(&pkt, command_type, payload);
     send_packet(fd, &pkt);
+}
+
+/* Lấy username của phiên hợp lệ để ghi log sự kiện đội (không bao giờ ghi mật khẩu) */
+static const char *session_name_or_unknown(int fd) {
+    if (session_is_valid_fd(fd) && sessions[fd].username[0] != '\0') {
+        return sessions[fd].username;
+    }
+    return "unknown";
+}
+
+/*
+ * Kiểm tra tên đội đã tồn tại trong danh sách đội đang hoạt động hay chưa (không phân biệt hoa thường).
+ * [ngoài bài giảng] Dùng strcasecmp() (<strings.h>) để so sánh chuỗi bỏ qua hoa/thường; bài giảng chỉ dùng strcmp().
+ */
+static int team_name_exists(const char *team_name) {
+    for (int i = 0; i < MAX_TEAMS; i++) {
+        if (teams[i].team_id != -1 &&
+            strcasecmp(teams[i].team_name, team_name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void team_init_all(void) {
@@ -195,6 +218,8 @@ int team_add_member(int team_id, int fd) {
     }
     /* Đã có đội thì mọi lời mời và đơn xin khác của người này hết hiệu lực */
     team_clear_requests(fd);
+    LOG_INFO("JOIN_TEAM team_id=%d fd=%d user=%s",
+             team_id, fd, session_name_or_unknown(fd));
     return 0;
 }
 
@@ -238,6 +263,8 @@ int team_remove_member(int team_id, int fd) {
                 sessions[fd].team_id = -1;
                 sessions[fd].is_in_game = 0;
             }
+            LOG_INFO("LEAVE_TEAM team_id=%d fd=%d user=%s",
+                     team_id, fd, session_name_or_unknown(fd));
             if (teams[slot].member_count == 0) {
                 clear_team_slot(slot);
                 LOG_INFO("Team #%d disbanded: no members left", team_id);
@@ -254,10 +281,12 @@ int team_remove_member(int team_id, int fd) {
 }
 
 int team_create(int leader_fd, const char *team_name) {
+    // Theo bài giảng mục 4.3: từ chối tạo định danh trùng bằng mã phản hồi lỗi sẵn có (handle_create_team trả 203 DENIED).
     if (!session_is_logged_in(leader_fd) ||
         !valid_team_name(team_name) ||
         team_find_by_leader_fd(leader_fd) != -1 ||
-        team_find_by_member_fd(leader_fd) != -1) {
+        team_find_by_member_fd(leader_fd) != -1 ||
+        team_name_exists(team_name)) {
         return -1;
     }
     int slot = -1;

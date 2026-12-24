@@ -314,6 +314,13 @@ static void cleanup_client(int fd) {
         team_clear_requests(fd);
     }
 
+    /* Lưu lại tên người chơi (nếu đã đăng nhập) trước khi session_reset() xóa sạch phiên */
+    char disconnected_user[USERNAME_SESSION_MAX];
+    snprintf(disconnected_user, sizeof(disconnected_user), "%s",
+             (session_is_logged_in(fd) && sessions[fd].username[0] != '\0')
+                 ? sessions[fd].username
+                 : "guest");
+
     /*
      * Bước d: Xóa phiên, đóng socket (theo bài giảng mục 2.3: close()) và xóa bộ đệm client.
      * Theo bài giảng mục 3.5: thông thường phải gọi FD_CLR(fd, &fdset) để gỡ fd khỏi tập select();
@@ -324,8 +331,8 @@ static void cleanup_client(int fd) {
     close(fd);
     memset(&clients[fd], 0, sizeof(clients[fd]));
 
-    /* Bước e: Ghi log ngắt kết nối */
-    LOG_INFO("Client disconnected fd=%d", fd);
+    /* Bước e: Ghi log ngắt kết nối theo từ khóa DISCONNECT (không ghi mật khẩu) */
+    LOG_INFO("DISCONNECT fd=%d user=%s", fd, disconnected_user);
 }
 
 /* Xử lý CMD_ATTACK: payload dạng "target_username|weapon_code" */
@@ -881,7 +888,7 @@ static void accept_clients(int listener) {
         clients[fd].active = 1;
         clients[fd].expected_len = WIRE_HEADER_SIZE;
         session_open(fd);
-        LOG_INFO("Client connected: fd=%d", fd);
+        LOG_INFO("CONNECT fd=%d", fd);
     }
 }
 

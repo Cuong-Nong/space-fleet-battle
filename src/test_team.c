@@ -121,6 +121,19 @@ static void test_team_crud(void) {
     check("CREATE_TEAM hop le tra team_id", received(0, CMD_OK, "100 OK|1"));
     check("Nguoi tao doi chuyen sang IN_TEAM",
           session_get_state(players[0].server_fd) == STATE_IN_TEAM);
+    call(handle_create_team, 3, "Doi Xanh");
+    check("CREATE_TEAM trung ten chinh xac tra 203",
+          received(3, CMD_ERROR, "203 DENIED") && team_get_count() == 1 &&
+          session_get_state(players[3].server_fd) == STATE_LOBBY);
+    call(handle_create_team, 3, "doi xanh");
+    check("CREATE_TEAM trung ten khac hoa thuong (chu thuong) tra 203",
+          received(3, CMD_ERROR, "203 DENIED") && team_get_count() == 1);
+    call(handle_create_team, 3, "DOI XANH");
+    check("CREATE_TEAM trung ten khac hoa thuong (chu hoa) tra 203",
+          received(3, CMD_ERROR, "203 DENIED") && team_get_count() == 1 &&
+          session_get_state(players[3].server_fd) == STATE_LOBBY);
+    check("team_create() trung ten khac hoa thuong tra -1",
+          team_create(players[3].server_fd, "dOi XaNh") == -1);
     call(handle_create_team, 0, "Khac");
     check("CREATE_TEAM khi da co doi tra 203", received(0, CMD_ERROR, "203 DENIED"));
     call(handle_create_team, 2, "12345678901234567890123456789012");
@@ -168,6 +181,11 @@ static void test_team_crud(void) {
           session_get_state(players[1].server_fd) == STATE_LOBBY);
     check("Xoa doi khong anh huong doi khac",
           team_get_count() == 1 && team_is_leader(2, players[2].server_fd));
+    call(handle_create_team, 3, "doi xanh");
+    check("CREATE_TEAM dung lai ten sau khi doi cu bi xoa thanh cong",
+          received(3, CMD_OK, "100 OK|1") && team_get_count() == 2);
+    check("Don doi vua tao lai truoc ca kiem thu day bang doi",
+          team_delete(1) == 0 && session_get_state(players[3].server_fd) == STATE_LOBBY);
 
     /* Đầy bảng đội: LIST_TEAMS với mọi tên dài tối đa vẫn phải vừa một gói */
     team_init_all();
