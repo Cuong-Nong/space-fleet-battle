@@ -6,3 +6,8 @@
 - Cau truc moi tu `main`: `src/session.c` -> `src/session_manager.c`, tach `src/server_net.c`
 - Ket qua `test_engine`: **154 PASS, 0 FAIL** (Ca 1-14 va `test_edge_cases`: FD loi `-1`, `msg_size == 0`, tan cong sau ket thuc `-6`, `destroy_match`)
 - Cac bo test khac (build qua `Makefile`): `test_auth`, `test_logger`, `test_protocol`, `test_session`, `test_team`, `test_server_net`
+
+## Smoke test build & server
+- `make clean && make`: build sach `server`, `client`, `test_server_net` va cac bo test
+- `timeout 3 ./server 15669`: log khoi tao luu tai `/tmp/srv_smoke.log`
+- Khong bat `DEBUG_FORCE_MATCH` khi nop bai
