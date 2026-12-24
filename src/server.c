@@ -748,6 +748,8 @@ static int read_client(int fd) {
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
+        // Theo bài giảng mục 2.3 & 3.5: khi recv() trả -1 (kể cả ETIMEDOUT/ECONNRESET do TCP Keepalive
+        // phát hiện peer chết), trả -1 để run_server() gọi cleanup_client(fd) dọn trận/đội/phiên và close().
         LOG_ERROR("recv failed on fd=%d: %s", fd, strerror(errno));
         return -1;
     }
@@ -805,11 +807,30 @@ static int write_client(int fd) {
     return 0;
 }
 
+/* Đếm số client đang hoạt động từ mảng clients[] để kiểm tra ngưỡng MAX_CONNECTIONS */
+static int count_active_clients(void) {
+    int count = 0;
+
+    for (int fd = 0; fd < FD_SETSIZE; ++fd) {
+        if (clients[fd].active) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static void accept_clients(int listener) {
     for (;;) {
         int fd = server_net_accept_client(listener);
         if (fd < 0) {
             return;
+        }
+
+        // Theo bài giảng mục 3.5: giới hạn số kết nối dưới FD_SETSIZE; vượt ngưỡng thì gửi lỗi và đóng ngay.
+        int active = count_active_clients();
+        if (!server_net_can_accept(active, MAX_CONNECTIONS)) {
+            server_net_reject_full(fd, active, MAX_CONNECTIONS);
+            continue;
         }
 
         memset(&clients[fd], 0, sizeof(clients[fd]));

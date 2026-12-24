@@ -1,13 +1,20 @@
 #include "server_net.h"
+#include "protocol.h"
 #include "logger.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+/* [ngoài bài giảng] Kiểm tra tĩnh lúc biên dịch để chắc chắn MAX_CONNECTIONS luôn nhỏ hơn FD_SETSIZE. */
+_Static_assert(MAX_CONNECTIONS > 0 && MAX_CONNECTIONS < FD_SETSIZE,
+               "MAX_CONNECTIONS must be positive and strictly less than FD_SETSIZE");
 
 int server_net_set_nonblocking(int fd) {
     // [ngoài bài giảng] Gọi fcntl(fd, F_GETFL, 0) trước để bảo toàn các cờ cũ khi bật thêm O_NONBLOCK.
@@ -21,14 +28,64 @@ int server_net_set_nonblocking(int fd) {
     return 0;
 }
 
+int server_net_enable_keepalive(int fd) {
+    int enable = 1;
+    int idle = SERVER_NET_KEEPALIVE_IDLE;
+    int interval = SERVER_NET_KEEPALIVE_INTVL;
+    int count = SERVER_NET_KEEPALIVE_CNT;
+
+    // [ngoài bài giảng] Bật SO_KEEPALIVE + TCP_KEEPIDLE (30s) + TCP_KEEPINTVL (10s) + TCP_KEEPCNT (3)
+    // để tầng TCP tự dò peer chết (rút cáp/mất mạng đột ngột) rồi báo lỗi qua recv(),
+    // tránh dùng idle timeout ở tầng ứng dụng vì sẽ ngắt nhầm người chơi đang ngồi chờ trong sảnh.
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) < 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
 int server_net_is_fd_valid(int fd) {
-    // [ngoài bài giảng] Kiểm tra tường minh 0 <= fd < FD_SETSIZE để tránh ghi tràn fd_set của select() (mục 3.5).
+    // Theo bài giảng mục 3.5: fd_set của select() có giới hạn FD_SETSIZE (1024), nên chỉ nhận 0 <= fd < FD_SETSIZE.
     return (fd >= 0 && fd < FD_SETSIZE) ? 1 : 0;
+}
+
+int server_net_can_accept(int active_connections, int max_connections) {
+    // Theo bài giảng mục 3.5: ngưỡng kết nối đồng thời phải nhỏ hơn FD_SETSIZE để chừa fd cho listener và log.
+    if (max_connections <= 0 || max_connections >= FD_SETSIZE) {
+        return 0;
+    }
+    return (active_connections >= 0 && active_connections < max_connections) ? 1 : 0;
+}
+
+void server_net_reject_full(int fd, int active_connections, int max_connections) {
+    Packet err_pkt;
+
+    if (fd < 0) {
+        return;
+    }
+
+    // Theo bài giảng mục 4.3 & 2.3: gửi phản hồi mã lỗi 3 chữ số cho client rồi đóng socket bằng close().
+    packet_set(&err_pkt, CMD_ERROR, "207 INVALID STATE|SERVER FULL");
+    if (send_packet(fd, &err_pkt) < 0) {
+        LOG_WARN("Khong gui duoc thong bao SERVER FULL toi fd=%d", fd);
+    }
+
+    LOG_WARN("Rejecting client fd=%d: server full (%d/%d)",
+             fd, active_connections, max_connections);
+    // Theo bài giảng mục 2.3: shutdown(SHUT_WR) báo hết dữ liệu trước khi close() để client kịp đọc gói lỗi.
+    shutdown(fd, SHUT_WR);
+    close(fd);
 }
 
 int server_net_prepare_client(int fd) {
     // Theo bài giảng mục 3.1: đặt socket client mới chấp nhận sang chế độ non-blocking.
-    if (!server_net_is_fd_valid(fd) || server_net_set_nonblocking(fd) < 0) {
+    // [ngoài bài giảng] Bật thêm TCP Keepalive để phát hiện kết nối chết (rút cáp) cho mọi client.
+    if (!server_net_is_fd_valid(fd) ||
+        server_net_set_nonblocking(fd) < 0 ||
+        server_net_enable_keepalive(fd) < 0) {
         LOG_WARN("Rejecting client: descriptor unavailable (fd=%d)", fd);
         if (fd >= 0) {
             // Theo bài giảng mục 2.3: đóng socket không sử dụng bằng close().
@@ -114,7 +171,7 @@ int server_net_create_listener(const char *port) {
 
 int server_net_accept_client(int listener) {
     for (;;) {
-        // Theo bài giảng mục 2.3: chấp nhận kết nối TCP từ client bằng hàm accept().
+        // Theo bài giảng mục 2.3: chấp nhận kết nối TCP mới bằng hàm accept().
         int fd = accept(listener, NULL, NULL);
 
         if (fd < 0) {

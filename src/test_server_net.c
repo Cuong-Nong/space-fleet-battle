@@ -1,9 +1,11 @@
 #include "server_net.h"
+#include "protocol.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
@@ -27,6 +29,35 @@ static void check(const char *name, int condition) {
 static int is_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     return (flags >= 0 && (flags & O_NONBLOCK) != 0);
+}
+
+/* [ngoài bài giảng] Kiểm tra SO_KEEPALIVE và các thông số TCP_KEEP* bằng getsockopt() */
+static int has_expected_keepalive(int fd) {
+    int enabled = 0;
+    int idle = 0;
+    int interval = 0;
+    int count = 0;
+    socklen_t len = sizeof(int);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, &len) < 0 || enabled == 0) {
+        return 0;
+    }
+    len = sizeof(int);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) < 0 ||
+        idle != SERVER_NET_KEEPALIVE_IDLE) {
+        return 0;
+    }
+    len = sizeof(int);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &len) < 0 ||
+        interval != SERVER_NET_KEEPALIVE_INTVL) {
+        return 0;
+    }
+    len = sizeof(int);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, &len) < 0 ||
+        count != SERVER_NET_KEEPALIVE_CNT) {
+        return 0;
+    }
+    return 1;
 }
 
 /*
@@ -111,7 +142,7 @@ int main(void) {
     printf("   KIEM THU MODULE SERVER_NET (TEST SERVER NET)\n");
     printf("============================================================\n");
 
-    /* 1. Kiểm tra giới hạn mô tả socket theo FD_SETSIZE */
+    /* 1. Kiểm tra giới hạn mô tả socket theo FD_SETSIZE và hằng MAX_CONNECTIONS */
     check("server_net_is_fd_valid(-1) == 0", server_net_is_fd_valid(-1) == 0);
     check("server_net_is_fd_valid(0) == 1", server_net_is_fd_valid(0) == 1);
     check("server_net_is_fd_valid(FD_SETSIZE - 1) == 1",
@@ -119,16 +150,37 @@ int main(void) {
     check("server_net_is_fd_valid(FD_SETSIZE) == 0",
           server_net_is_fd_valid(FD_SETSIZE) == 0);
 
-    /* 2. Kiểm tra đặt chế độ non-blocking */
+    check("MAX_CONNECTIONS >= 61 (load_test) va < FD_SETSIZE",
+          MAX_CONNECTIONS >= 61 && MAX_CONNECTIONS < FD_SETSIZE);
+    check("server_net_can_accept(0, MAX_CONNECTIONS) == 1",
+          server_net_can_accept(0, MAX_CONNECTIONS) == 1);
+    check("server_net_can_accept(MAX_CONNECTIONS - 1, MAX_CONNECTIONS) == 1",
+          server_net_can_accept(MAX_CONNECTIONS - 1, MAX_CONNECTIONS) == 1);
+    check("server_net_can_accept(MAX_CONNECTIONS, MAX_CONNECTIONS) == 0",
+          server_net_can_accept(MAX_CONNECTIONS, MAX_CONNECTIONS) == 0);
+    check("server_net_can_accept(-1, MAX_CONNECTIONS) == 0",
+          server_net_can_accept(-1, MAX_CONNECTIONS) == 0);
+    check("server_net_can_accept(0, 0) == 0",
+          server_net_can_accept(0, 0) == 0);
+    check("server_net_can_accept(0, FD_SETSIZE) == 0",
+          server_net_can_accept(0, FD_SETSIZE) == 0);
+
+    /* 2. Kiểm tra đặt chế độ non-blocking và TCP Keepalive */
     check("server_net_set_nonblocking(-1) == -1",
           server_net_set_nonblocking(-1) == -1);
+    check("server_net_enable_keepalive(-1) == -1",
+          server_net_enable_keepalive(-1) == -1);
 
     int raw_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    check("Tao socket tam de test non-blocking", raw_sock >= 0);
+    check("Tao socket tam de test non-blocking va keepalive", raw_sock >= 0);
     if (raw_sock >= 0) {
         check("server_net_set_nonblocking(raw_sock) == 0",
               server_net_set_nonblocking(raw_sock) == 0);
         check("Socket da duoc bat co O_NONBLOCK", is_nonblocking(raw_sock));
+        check("server_net_enable_keepalive(raw_sock) == 0",
+              server_net_enable_keepalive(raw_sock) == 0);
+        check("Socket da bat SO_KEEPALIVE va TCP_KEEP* (30s/10s/3)",
+              has_expected_keepalive(raw_sock));
 
         /* Kiểm tra server_net_prepare_client với socket hợp lệ, fd âm, fd đã đóng và >= FD_SETSIZE */
         check("server_net_prepare_client(raw_sock) tra ve dung fd",
@@ -148,6 +200,11 @@ int main(void) {
         close(closed_fd);
         check("server_net_prepare_client(fd da dong) == -1",
               server_net_prepare_client(closed_fd) == -1);
+
+        /* Kiểm tra server_net_reject_full với fd âm và fd đã đóng (không crash) */
+        server_net_reject_full(-1, MAX_CONNECTIONS, MAX_CONNECTIONS);
+        server_net_reject_full(closed_fd, MAX_CONNECTIONS, MAX_CONNECTIONS);
+        check("server_net_reject_full(-1 va fd da dong) xu ly an toan", 1);
     }
 
     /* 3. Kiểm tra các tham số cổng không hợp lệ của server_net_create_listener */
@@ -208,6 +265,8 @@ int main(void) {
                   s1 < FD_SETSIZE && s2 < FD_SETSIZE);
             check("Ca 2 socket client duoc dat O_NONBLOCK",
                   is_nonblocking(s1) && is_nonblocking(s2));
+            check("Ca 2 socket client duoc bat TCP Keepalive (30s/10s/3)",
+                  has_expected_keepalive(s1) && has_expected_keepalive(s2));
 
             /* Thử gửi/nhận dữ liệu qua cặp (c1, s1) */
             const char *ping = "ping";
@@ -227,6 +286,36 @@ int main(void) {
             int extra = server_net_accept_client(listener);
             check("Het ket noi cho -> server_net_accept_client() tra -1 (EAGAIN/EWOULDBLOCK)",
                   extra == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+            /* 5b. Mô phỏng vượt giới hạn kết nối: gửi 207 INVALID STATE|SERVER FULL rồi đóng socket */
+            int c3 = connect_loopback(family, port);
+            int s3 = (c3 >= 0 && wait_readable(listener, 500) > 0)
+                         ? server_net_accept_client(listener)
+                         : -1;
+            check("Accept client thu 3 de test tu choi SERVER FULL",
+                  c3 >= 0 && s3 >= 0);
+            if (c3 >= 0 && s3 >= 0) {
+                check("server_net_can_accept(2, 2) == 0 khi da dat gioi han",
+                      server_net_can_accept(2, 2) == 0);
+                server_net_reject_full(s3, 2, 2);
+
+                Packet err_pkt;
+                int got_err = (wait_readable(c3, 500) > 0)
+                                  ? recv_packet(c3, &err_pkt)
+                                  : -1;
+                check("Client vuot nguong nhan dung CMD_ERROR \"207 INVALID STATE|SERVER FULL\"",
+                      got_err > 0 &&
+                      err_pkt.header.command_type == CMD_ERROR &&
+                      strcmp(err_pkt.payload, "207 INVALID STATE|SERVER FULL") == 0);
+
+                Packet eof_pkt;
+                int got_eof = (wait_readable(c3, 500) > 0)
+                                  ? recv_packet(c3, &eof_pkt)
+                                  : -1;
+                check("Sau khi gui SERVER FULL, server da dong socket (client doc duoc EOF)",
+                      got_eof == 0 && fcntl(s3, F_GETFD) < 0);
+            }
+            if (c3 >= 0) close(c3);
         }
 
         if (s1 >= 0) close(s1);
