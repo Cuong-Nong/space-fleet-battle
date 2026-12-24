@@ -4,7 +4,7 @@ Công cụ kiểm thử E2E 2v2 cho game Phi đội không gian (công cụ ki�
 
 Hướng dẫn chạy:
   1) Biên dịch server với cờ debug (có thể thêm -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 để chạy nhanh):
-     gcc -std=gnu11 -Wall -Wextra -g -pthread -DDEBUG_FORCE_MATCH -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 -Isrc src/server.c src/protocol.c src/auth.c src/session.c src/team.c src/game_logic.c src/shop.c src/chest.c src/combat.c src/logger.c -o /tmp/server_debug
+     gcc -std=gnu11 -Wall -Wextra -g -pthread -DDEBUG_FORCE_MATCH -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 -Isrc src/server.c src/protocol.c src/auth.c src/session_manager.c src/team.c src/game_logic.c src/shop.c src/chest.c src/combat.c src/logger.c -o /tmp/server_debug
   2) Chạy server: /tmp/server_debug 9000
   3) Chạy script: python3 scripts/e2e_2v2.py 127.0.0.1 9000
 """

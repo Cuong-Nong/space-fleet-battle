@@ -487,7 +487,7 @@ static void test_handlers_over_loopback(void) {
 
     /*
      * Gọi trực tiếp handle_register() khi fd đã đăng nhập:
-     * Lưu ý thiết kế: việc chặn CMD_REGISTER khi đã đăng nhập nằm ở check_auth() (session.c);
+     * Lưu ý thiết kế: việc chặn CMD_REGISTER khi đã đăng nhập nằm ở check_auth() (session_manager.c);
      * bản thân handle_register() chỉ kiểm tra session_is_valid_fd(), tạo tài khoản mới và giữ nguyên phiên hiện tại.
      */
     send_register(s1, "charlie|Pass9999");
