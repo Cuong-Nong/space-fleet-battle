@@ -239,25 +239,40 @@ static void input_byte(Input *input, unsigned char c, int tty) {
     }
 }
 
-/* A legacy update is one player, with aggregate armor. An extended
- * update describes the recipient and lists opposing targets. */
+/*
+ * Hiển thị gói CMD_STATE_UPDATE theo 3 dạng:
+ * - 11 trường (server thật, protocol.h):
+ *   username|hp|armor|coin|team_id|is_dead|ammo30|laser_shots|missiles|armor1|armor2
+ * - 7 trường (mở rộng, test_client.py): username|hp|armor1|coin|armor2|weapons|targets
+ * - 4 trường (cũ, test_client.py):      username|hp|armor|coin
+ */
 static int show_state(const char *payload) {
     char copy[MAX_LEN + 1];
     strcpy(copy, payload);
-    char *fields[7] = {copy};
+    char *fields[11] = {copy};
     size_t count = 1;
     for (char *p = copy; *p; ++p) {
         if (*p == '|') {
-            if (count == 7) return 0;
+            if (count == 11) return 0;
             *p = '\0';
             fields[count++] = p + 1;
         } else if ((unsigned char)*p < 32 || *p == 127) {
             return 0;
         }
     }
-    if ((count != 4 && count != 7) || !fields[0][0]) return 0;
-    for (size_t i = 1; i <= (count == 4 ? 3u : 4u); ++i) {
+    if ((count != 4 && count != 7 && count != 11) || !fields[0][0]) return 0;
+    size_t num_end = (count == 4) ? 3u : (count == 7 ? 4u : 10u);
+    for (size_t i = 1; i <= num_end; ++i) {
         if (!*fields[i] || fields[i][strspn(fields[i], "0123456789")]) return 0;
+    }
+    if (count == 11) {
+        if (strcmp(fields[5], "0") != 0 && strcmp(fields[5], "1") != 0) return 0;
+        const char *status = strcmp(fields[5], "0") == 0 ? "SONG" : "CHET";
+        printf("[TRAN DAU] %-16s (Doi %s, %s) | HP:%-4s | Giap:%s (%s+%s) | Coin:%s | 30mm:%s Laze:%s TenLua:%s\n",
+               fields[0], fields[4], status, fields[1],
+               fields[2], fields[9], fields[10], fields[3],
+               fields[6], fields[7], fields[8]);
+        return 1;
     }
     puts("=== CHIEN TRUONG ===");
     printf("%-20s | %-6s | %-9s | %-6s | %s\n",
