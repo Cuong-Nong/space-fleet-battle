@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 (REGISTER, LOGIN, LOGOUT, CREATE_TEAM, DELETE_TEAM, LIST_TEAMS, LIST_MEMBERS,
  JOIN_REQUEST, JOIN_APPROVE, INVITE, INVITE_ACCEPT, LEAVE_TEAM, KICK_MEMBER,
  CHALLENGE, CHALLENGE_ACCEPT) = range(1, 16)
-NOTIFY, OK, ERROR = 24, 25, 26
+BROADCAST_CHEST, STATE_UPDATE, NOTIFY, OK, ERROR = 17, 22, 24, 25, 26
+ASYNC_PUSH = (NOTIFY, STATE_UPDATE, BROADCAST_CHEST)
 
 
 class Player:
@@ -29,7 +30,10 @@ class Player:
     def ask(self, cmd, payload=""):
         data = payload.encode()
         self.sock.sendall(struct.pack("!ii", len(data), cmd) + data)
-        return self.receive()
+        while True:
+            reply = self.receive()
+            if reply[0] not in ASYNC_PUSH:
+                return reply
 
     def ok(self, cmd, payload="", text="100 OK"):
         reply = self.ask(cmd, payload)
