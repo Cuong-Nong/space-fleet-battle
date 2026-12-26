@@ -10,4 +10,4 @@
 ## Smoke test build & server
 - `make clean && make`: build sach `server`, `client`, `test_server_net` va cac bo test
 - `timeout 3 ./server 15669`: log khoi tao luu tai `/tmp/srv_smoke.log`
-- Khong bat `DEBUG_FORCE_MATCH` khi nop bai
+- Co DEBUG_FORCE_MATCH da duoc go khoi server (tao tran qua luong thach dau that)
