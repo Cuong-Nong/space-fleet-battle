@@ -4,3 +4,15 @@
 4|BAC|Hien tuong nhieu goi tin TCP bi gop chung trong 1 lan recv goi la gi?|dinh goi
 5|VANG|Ham khoa mutex trong thu vien pthread cua C la gi?|pthread_mutex_lock
 6|VANG|Cong mac dinh cua giao thuc HTTPS la bao nhieu?|443
+7|DONG|Trong mo hinh OSI co tat ca bao nhieu tang?; A. 4; B. 5; C. 6; D. 7|D
+8|DONG|Giao thuc nao khong huong ket noi (connectionless) o tang giao van?; A. TCP; B. UDP; C. HTTP; D. FTP|B
+9|DONG|Cong mac dinh cua giao thuc HTTP la bao nhieu?; A. 21; B. 22; C. 80; D. 443|C
+10|DONG|Ham nao phia Client dung de ket noi toi TCP Server?; A. bind(); B. listen(); C. accept(); D. connect()|D
+11|BAC|Ham nao chuyen so cong 16-bit tu host byte order sang network byte order?; A. htons(); B. htonl(); C. ntohs(); D. inet_addr()|A
+12|BAC|Khi ben kia dong ket noi TCP binh thuong, ham recv() tra ve gia tri nao?; A. -1; B. 0; C. 1; D. EAGAIN|B
+13|BAC|Co nao truyen vao send() giup tranh tin hieu SIGPIPE khi socket da dong?; A. MSG_PEEK; B. MSG_WAITALL; C. MSG_NOSIGNAL; D. MSG_OOB|C
+14|BAC|Gioi han mac dinh FD_SETSIZE cua fd_set trong select() tren Linux la bao nhieu?; A. 64; B. 256; C. 512; D. 1024|D
+15|VANG|Tuy chon setsockopt nao cho phep bind lai cong dang o trang thai TIME_WAIT?; A. SO_KEEPALIVE; B. SO_REUSEADDR; C. SO_LINGER; D. SO_BROADCAST|B
+16|VANG|Ma loi nao duoc tra ve khi socket non-blocking chua co du lieu de recv()?; A. EWOULDBLOCK; B. EBADF; C. ECONNREFUSED; D. EADDRINUSE|A
+17|VANG|Ham nao giai phong danh sach dia chi do getaddrinfo() cap phat?; A. close(); B. free(); C. freeaddrinfo(); D. shutdown()|C
+18|VANG|Co che TCP Keepalive gui goi do sau thoi gian im lang duoc cau hinh boi tuy chon nao?; A. TCP_NODELAY; B. TCP_KEEPIDLE; C. SO_RCVTIMEO; D. O_NONBLOCK|B

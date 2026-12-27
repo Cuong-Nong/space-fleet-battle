@@ -886,11 +886,10 @@ static void tick_matches(void) {
         timer->last_tick = current_tick;
 
         if (now >= timer->next_chest) {
-            char msg[MAX_LEN + 1];
-            msg[0] = '\0';
-
-            /* Nếu rương cũ chưa ai mở thì spawn_random_chest() sẽ thay thế bằng rương mới */
-            if (spawn_random_chest(m->match_id, msg, sizeof(msg)) == 0) {
+            /* Nếu rương cũ chưa ai mở thì spawn_random_chest() sẽ thay thế bằng rương mới.
+             * Chỉ gửi duy nhất CMD_BROADCAST_CHEST ("id|type|question") để client tự hiển thị
+             * gọn trong 1 thông báo, tránh in lặp thêm 1 dòng CMD_NOTIFY. */
+            if (spawn_random_chest(m->match_id, NULL, 0) == 0) {
                 Chest *c = get_match_chest(m->match_id);
                 if (c != NULL) {
                     char chest_payload[MAX_LEN + 1];
@@ -902,9 +901,6 @@ static void tick_matches(void) {
                         LOG_WARN("Payload CMD_BROADCAST_CHEST vuot MAX_LEN cho Match #%d",
                                  m->match_id);
                     }
-                }
-                if (msg[0] != '\0') {
-                    send_to_match(m, CMD_NOTIFY, msg);
                 }
             } else {
                 LOG_WARN("Khong the tha ruong cho Match #%d", m->match_id);
