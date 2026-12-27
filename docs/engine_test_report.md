@@ -10,4 +10,19 @@
 ## Smoke test build & server
 - `make clean && make`: build sach `server`, `client`, `test_server_net` va cac bo test
 - `timeout 3 ./server 15669`: log khoi tao luu tai `/tmp/srv_smoke.log`
+- Khong bat `DEBUG_FORCE_MATCH` khi nop bai
+## Tổng kết Unit Test (7 suites)
+
+| Suite | PASS | FAIL | Trạng thái |
+|---|---:|---:|---|
+| `test_engine` | 154 | 0 | PASS |
+| `test_team` | 116 | 0 | PASS |
+| `test_auth` | 106 | 0 | PASS |
+| `test_server_net` | 43 | 0 | PASS |
+| `test_session` | 36 | 0 | PASS |
+| `test_protocol` | 17 | 0 | PASS |
+| `test_logger` | 5 | 0 | PASS |
+| **Tổng cộng** | **497** | **0** | **100% PASS** |
+
+- **E2E 2v2 (`scripts/e2e_2v2.py` với `-DDEBUG_FORCE_MATCH`):** Tạo đội và vào trận thành công, hiện dừng ở pha tranh mở rương kho báu đầu tiên.
 - Co DEBUG_FORCE_MATCH da duoc go khoi server (tao tran qua luong thach dau that)
