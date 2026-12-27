@@ -50,6 +50,17 @@ def main():
                              b"Giap:500 (500+0)", b"Coin:1200", b"30mm:48 Laze:10 TenLua:1"):
                     assert part in board, board
                 assert b"STATE_UPDATE khong hop le" not in board, board
+                notify(peer, 17, "7|DONG|Trong mo hinh OSI co tat ca bao nhieu tang?; A. 4; B. 5; C. 6; D. 7")
+                chest = expect(master, b"> ATTACK foe|")
+                for part in (b"[Ruong 7 - DONG (100 Coin)] Trong mo hinh OSI co tat ca bao nhieu tang?",
+                             b"  A. 4", b"  B. 5", b"  C. 6", b"  D. 7",
+                             b"  -> go: CHEST_ANSWER 7|<A/B/C/D>"):
+                    assert part in chest, chest
+                notify(peer, 17, "2|BAC|Cau hoi ngan?")
+                chest2 = expect(master, b"> ATTACK foe|")
+                for part in (b"[Ruong 2 - BAC (500 Coin)] Cau hoi ngan?",
+                             b"  -> go: CHEST_ANSWER 2|<dap_an>"):
+                    assert part in chest2, chest2
                 os.write(master, b"2\n")
                 assert peer.recv(13, socket.MSG_WAITALL) == struct.pack("!ii", 5, 20) + b"foe|2"
                 notify(peer, 22, "invalid|1")

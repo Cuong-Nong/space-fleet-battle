@@ -286,11 +286,80 @@ static int show_state(const char *payload) {
     return 1;
 }
 
+static int chest_reward_coin(const char *type) {
+    if (strcasecmp(type, "VANG") == 0 || strcasecmp(type, "GOLD") == 0) return 2000;
+    if (strcasecmp(type, "BAC") == 0 || strcasecmp(type, "SILVER") == 0) return 500;
+    if (strcasecmp(type, "DONG") == 0 || strcasecmp(type, "BRONZE") == 0 ||
+        strcasecmp(type, "COPPER") == 0) return 100;
+    return 0;
+}
+
+/*
+ * Hiển thị gói CMD_BROADCAST_CHEST ("chest_id|type_name|question") gọn gàng:
+ * 1 dòng tiêu đề [Ruong <id> - <loai> (<coin> Coin)] <cau hoi>,
+ * nếu có phương án trắc nghiệm phân tách bằng "; " thì xuống dòng thụt lề từng đáp án,
+ * và in dòng hướng dẫn cú pháp CHEST_ANSWER ngay bên dưới.
+ */
+static int show_chest(const char *payload) {
+    const char *sep1 = strchr(payload, '|');
+    if (sep1 == NULL || sep1 == payload) return 0;
+    const char *sep2 = strchr(sep1 + 1, '|');
+    if (sep2 == NULL || sep2 == sep1 + 1 || sep2[1] == '\0') return 0;
+
+    size_t id_len = (size_t)(sep1 - payload);
+    size_t type_len = (size_t)(sep2 - sep1 - 1);
+    if (id_len >= 32 || type_len >= 32) return 0;
+
+    char id[32];
+    char type[32];
+    memcpy(id, payload, id_len);
+    id[id_len] = '\0';
+    memcpy(type, sep1 + 1, type_len);
+    type[type_len] = '\0';
+
+    int coin = chest_reward_coin(type);
+    const char *question = sep2 + 1;
+    const char *opt = strstr(question, "; ");
+    if (opt != NULL) {
+        if (coin > 0) {
+            printf("[Ruong %s - %s (%d Coin)] %.*s\n",
+                   id, type, coin, (int)(opt - question), question);
+        } else {
+            printf("[Ruong %s - %s] %.*s\n",
+                   id, type, (int)(opt - question), question);
+        }
+        const char *cur = opt + 2;
+        while (*cur != '\0') {
+            while (*cur == ' ') cur++;
+            const char *next = strstr(cur, "; ");
+            if (next != NULL) {
+                printf("  %.*s\n", (int)(next - cur), cur);
+                cur = next + 2;
+            } else {
+                if (*cur != '\0') printf("  %s\n", cur);
+                break;
+            }
+        }
+        printf("  -> go: CHEST_ANSWER %s|<A/B/C/D>\n", id);
+    } else {
+        if (coin > 0) {
+            printf("[Ruong %s - %s (%d Coin)] %s\n", id, type, coin, question);
+        } else {
+            printf("[Ruong %s - %s] %s\n", id, type, question);
+        }
+        printf("  -> go: CHEST_ANSWER %s|<dap_an>\n", id);
+    }
+    return 1;
+}
+
 static void show_packet(const Packet *packet) {
     update_screen(packet);
     if (packet->header.command_type == CMD_STATE_UPDATE) {
         if (!show_state(packet->payload)) puts("STATE_UPDATE khong hop le.");
         return;
+    }
+    if (packet->header.command_type == CMD_BROADCAST_CHEST) {
+        if (show_chest(packet->payload)) return;
     }
     const char *name = protocol_cmd_name(packet->header.command_type);
     printf("[SERVER] %s %s\n", name ? name : "UNKNOWN", packet->payload);
