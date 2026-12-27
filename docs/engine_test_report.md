@@ -25,3 +25,4 @@
 | **Tổng cộng** | **497** | **0** | **100% PASS** |
 
 - **E2E 2v2 (`scripts/e2e_2v2.py` với `-DDEBUG_FORCE_MATCH`):** Tạo đội và vào trận thành công, hiện dừng ở pha tranh mở rương kho báu đầu tiên.
+- Co DEBUG_FORCE_MATCH da duoc go khoi server (tao tran qua luong thach dau that)

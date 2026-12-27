@@ -3,9 +3,9 @@
 Công cụ kiểm thử E2E 2v2 cho game Phi đội không gian (công cụ kiểm thử, ngoài phạm vi bài giảng).
 
 Hướng dẫn chạy:
-  1) Biên dịch server với cờ debug (có thể thêm -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 để chạy nhanh):
-     gcc -std=gnu11 -Wall -Wextra -g -pthread -DDEBUG_FORCE_MATCH -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 -Isrc src/server.c src/protocol.c src/auth.c src/session_manager.c src/team.c src/game_logic.c src/shop.c src/chest.c src/combat.c src/logger.c -o /tmp/server_debug
-  2) Chạy server: /tmp/server_debug 9000
+  1) Biên dịch server bằng `make all` (hoặc biên dịch bản thả rương nhanh với -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4):
+     gcc -std=gnu11 -Wall -Wextra -g -pthread -DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4 -Isrc src/server.c src/server_net.c src/protocol.c src/auth.c src/session_manager.c src/team.c src/game_logic.c src/shop.c src/chest.c src/combat.c src/logger.c -o /tmp/server_fast_chest
+  2) Chạy server: ./server 9000 (hoặc /tmp/server_fast_chest 9000)
   3) Chạy script: python3 scripts/e2e_2v2.py 127.0.0.1 9000
 """
 
@@ -367,14 +367,25 @@ def main() -> int:
             raise RuntimeError(f"u3 duyet u4 that bai: {rbody}")
         u4.wait_notify_prefix(f"JOIN_APPROVED|{team_b}")
 
-        # 1. Tạo trận bằng đường tắt DEBUG_FORCE_MATCH (START_GAME <team_b>)
-        print(f"\n=== Tao tran bang START_GAME {team_b} (DEBUG_FORCE_MATCH) ===")
-        rcmd, rbody = u1.request(CMD_START_GAME, team_b)
+        # 1. Tạo trận bằng luồng thách đấu thật: CMD_CHALLENGE <target_team_id> -> CMD_CHALLENGE_ACCEPT <challenger_team_id>|1
+        print(f"\n=== Tao tran bang CMD_CHALLENGE {team_b} & CMD_CHALLENGE_ACCEPT {team_a}|1 ===")
+        rcmd, rbody = u1.request(CMD_CHALLENGE, team_b)
+        if rcmd != CMD_OK:
+            tracker.record("FAIL", "Tao tran", f"CMD_CHALLENGE {team_b} -> {rbody}")
+            return tracker.summary()
+        u3.wait_notify_prefix(f"CHALLENGE|{team_a}|")
+        rcmd, rbody = u3.request(CMD_CHALLENGE_ACCEPT, f"{team_a}|1")
+        match_start_ok = True
+        for client in clients:
+            try:
+                client.wait_notify_prefix("MATCH_START|")
+            except TimeoutError:
+                match_start_ok = False
         drain_all(clients, 0.4)
-        if rcmd == CMD_OK and "OK MATCH STARTED" in rbody:
+        if rcmd == CMD_OK and rbody == "100 OK" and match_start_ok:
             tracker.record("PASS", "Tao tran", f"team {team_a} vs team {team_b}")
         else:
-            tracker.record("FAIL", "Tao tran", f"phan hoi={rbody} (can chay server voi -DDEBUG_FORCE_MATCH)")
+            tracker.record("FAIL", "Tao tran", f"CMD_CHALLENGE_ACCEPT -> {rbody}, match_start={match_start_ok}")
             return tracker.summary()
 
         # 2. Kiểm tra nhận CMD_STATE_UPDATE đầu trận

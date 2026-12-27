@@ -44,6 +44,12 @@ def main():
                 board = expect(master, b"> ATTACK foe|")
                 for part in (b"Giap 1", b"Giap 2", b"laser:9", b"foe,other", b"500"):
                     assert part in board, board
+                notify(peer, 22, "alpha|990|500|1200|1|0|48|10|1|500|0")
+                board = expect(master, b"> ATTACK foe|")
+                for part in (b"[TRAN DAU]", b"alpha", b"Doi 1, SONG", b"HP:990",
+                             b"Giap:500 (500+0)", b"Coin:1200", b"30mm:48 Laze:10 TenLua:1"):
+                    assert part in board, board
+                assert b"STATE_UPDATE khong hop le" not in board, board
                 os.write(master, b"2\n")
                 assert peer.recv(13, socket.MSG_WAITALL) == struct.pack("!ii", 5, 20) + b"foe|2"
                 notify(peer, 22, "invalid|1")
