@@ -24,5 +24,5 @@
 | `test_logger` | 5 | 0 | PASS |
 | **Tổng cộng** | **497** | **0** | **100% PASS** |
 
-- **E2E 2v2 (`scripts/e2e_2v2.py` với `-DDEBUG_FORCE_MATCH`):** Tạo đội và vào trận thành công, hiện dừng ở pha tranh mở rương kho báu đầu tiên.
+- **E2E 2v2 (`scripts/e2e_2v2.py`, server build `-DCHEST_MIN_SEC=2 -DCHEST_MAX_SEC=4`):** **6/6 PASS** (tạo trận, `STATE_UPDATE` đủ 4 tàu, chống mở rương trùng, mua giáp/laser, trừ giáp trước HP, game over đúng đội thắng `winner=1`).
 - Co DEBUG_FORCE_MATCH da duoc go khoi server (tao tran qua luong thach dau that)
